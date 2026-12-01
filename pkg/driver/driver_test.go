@@ -2,7 +2,9 @@ package driver
 
 import (
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/baibeicha/goatui/pkg/driver/input"
 )
@@ -76,5 +78,57 @@ func TestConinOpening(t *testing.T) {
 	} else {
 		defer fout.Close()
 		t.Logf("CONOUT$ opened successfully: fd=%v", fout.Fd())
+	}
+}
+
+func TestDriverCleanCloseUnderRace(t *testing.T) {
+	d, err := NewDriver(WithoutKittyKeyboard())
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	if err := d.Init(); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	stopSize := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopSize:
+				return
+			default:
+				_, _, _ = d.Size()
+			}
+		}
+	}()
+
+	// Give readLoop/signalLoop a moment to start and block on input/events.
+	time.Sleep(15 * time.Millisecond)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- d.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(stopSize)
+		wg.Wait()
+		t.Fatal("Driver.Close hung waiting for background loops")
+	}
+
+	close(stopSize)
+	wg.Wait()
+
+	// Idempotent second Close should succeed cleanly without race or panic.
+	if err := d.Close(); err != nil {
+		t.Fatalf("second Close returned error: %v", err)
 	}
 }

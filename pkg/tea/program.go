@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -64,6 +65,14 @@ func WithoutKittyKeyboard() ProgramOption {
 	}
 }
 
+// WithFPS caps the render frame rate when fps > 0.
+// A value <= 0 disables frame-rate capping and renders immediately per event batch.
+func WithFPS(fps int) ProgramOption {
+	return func(p *Program) {
+		p.fps = fps
+	}
+}
+
 // Program runs the main event loop for a Model.
 type Program struct {
 	model         Model
@@ -78,6 +87,7 @@ type Program struct {
 	kittyExplicit bool
 	kittyDisabled bool
 	kittyFlags    int
+	fps           int
 }
 
 // NewProgram initializes a new TEA program with options.
@@ -174,25 +184,27 @@ func (p *Program) Run(ctx ...context.Context) (Model, error) {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
 
-	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		lastW, lastH, _ := p.driver.Size()
-		for {
-			select {
-			case <-appCtx.Done():
-				return
-			case <-p.stopChan:
-				return
-			case <-ticker.C:
-				w, h, _ := p.driver.Size()
-				if w > 0 && h > 0 && (w != lastW || h != lastH) {
-					lastW, lastH = w, h
-					p.Send(WindowSizeMsg{Width: w, Height: h})
+	if runtime.GOOS == "windows" {
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			lastW, lastH, _ := p.driver.Size()
+			for {
+				select {
+				case <-appCtx.Done():
+					return
+				case <-p.stopChan:
+					return
+				case <-ticker.C:
+					w, h, _ := p.driver.Size()
+					if w > 0 && h > 0 && (w != lastW || h != lastH) {
+						lastW, lastH = w, h
+						p.Send(WindowSizeMsg{Width: w, Height: h})
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// Ingest driver input events
 	go p.eventLoop()
@@ -212,6 +224,23 @@ func (p *Program) Run(ctx ...context.Context) (Model, error) {
 		p.execCmd(initCmd)
 	}
 
+	const maxDrain = 256
+	batch := make([]Msg, 0, maxDrain)
+
+	var frameInterval time.Duration
+	if p.fps > 0 {
+		frameInterval = time.Second / time.Duration(p.fps)
+	}
+	lastRender := time.Now()
+	dirty := false
+	var renderTimer *time.Timer
+	var renderTimerC <-chan time.Time
+	defer func() {
+		if renderTimer != nil {
+			renderTimer.Stop()
+		}
+	}()
+
 	for {
 		select {
 		case <-appCtx.Done():
@@ -225,51 +254,126 @@ func (p *Program) Run(ctx ...context.Context) (Model, error) {
 		case <-p.stopChan:
 			return p.model, nil
 
+		case <-renderTimerC:
+			renderTimerC = nil
+			if dirty {
+				dirty = false
+				p.renderFrame()
+				lastRender = time.Now()
+			}
+
 		case msg := <-p.msgs:
-			if msg == nil {
-				continue
+			batch = append(batch[:0], msg)
+			for len(batch) < maxDrain {
+				select {
+				case nextMsg := <-p.msgs:
+					batch = append(batch, nextMsg)
+				default:
+					goto drained
+				}
+			}
+		drained:
+			coalesced := coalesceMsgs(batch)
+			needsRender := false
+
+			for _, m := range coalesced {
+				if m == nil {
+					continue
+				}
+
+				// Handle QuitMsg
+				if _, ok := m.(QuitMsg); ok {
+					p.stop()
+					return p.model, nil
+				}
+
+				// Handle batch / sequence messages
+				if b, ok := m.(batchMsg); ok {
+					execBatch(b, p.Send)
+					continue
+				}
+				if s, ok := m.(sequenceMsg); ok {
+					execSequence(s, p.Send, p.stopChan)
+					continue
+				}
+
+				// Handle WindowSizeMsg
+				if ws, ok := m.(WindowSizeMsg); ok {
+					p.renderer.Resize(ws.Width, ws.Height)
+				}
+
+				// Dispatch to Model
+				var cmd Cmd
+				p.model, cmd = p.model.Update(m)
+				if cmd != nil {
+					p.execCmd(cmd)
+				}
+				needsRender = true
 			}
 
-			// Handle QuitMsg
-			if _, ok := msg.(QuitMsg); ok {
-				p.stop()
-				return p.model, nil
-			}
-
-			// Handle batch / sequence messages
-			if b, ok := msg.(batchMsg); ok {
-				execBatch(b, p.Send)
-				continue
-			}
-			if s, ok := msg.(sequenceMsg); ok {
-				go func(seq []Cmd) {
-					for _, c := range seq {
-						if c != nil {
-							if res := c(); res != nil {
-								p.Send(res)
+			if needsRender {
+				if frameInterval <= 0 {
+					p.renderFrame()
+					lastRender = time.Now()
+				} else {
+					elapsed := time.Since(lastRender)
+					if elapsed >= frameInterval {
+						if renderTimer != nil {
+							if !renderTimer.Stop() {
+								select {
+								case <-renderTimer.C:
+								default:
+								}
 							}
+							renderTimerC = nil
+						}
+						dirty = false
+						p.renderFrame()
+						lastRender = time.Now()
+					} else {
+						dirty = true
+						if renderTimerC == nil {
+							remaining := frameInterval - elapsed
+							if renderTimer == nil {
+								renderTimer = time.NewTimer(remaining)
+							} else {
+								if !renderTimer.Stop() {
+									select {
+									case <-renderTimer.C:
+									default:
+									}
+								}
+								renderTimer.Reset(remaining)
+							}
+							renderTimerC = renderTimer.C
 						}
 					}
-				}(s)
-				continue
+				}
 			}
-
-			// Handle WindowSizeMsg
-			if ws, ok := msg.(WindowSizeMsg); ok {
-				p.renderer.Resize(ws.Width, ws.Height)
-			}
-
-			// Dispatch to Model
-			var cmd Cmd
-			p.model, cmd = p.model.Update(msg)
-			if cmd != nil {
-				p.execCmd(cmd)
-			}
-
-			// Redraw frame
-			p.renderFrame()
 		}
 	}
+}
+
+func isMouseMotion(msg Msg) bool {
+	m, ok := msg.(MouseMsg)
+	return ok && m.Action == input.MouseMotion
+}
+
+// coalesceMsgs removes nil entries and collapses consecutive MouseMotion events
+// down to the most recent position while preserving the order of all other messages.
+func coalesceMsgs(msgs []Msg) []Msg {
+	out := msgs[:0]
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		if len(out) > 0 && isMouseMotion(out[len(out)-1]) && isMouseMotion(msg) {
+			out[len(out)-1] = msg
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out
 }
 
 func (p *Program) renderFrame() {

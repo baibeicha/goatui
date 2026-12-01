@@ -15,11 +15,20 @@ import (
 )
 
 type unixDriver struct {
+	mu          sync.Mutex
+	inFd        int
+	outFd       int
+	ttyFile     *os.File
+	wakeR       *os.File
+	wakeW       *os.File
+	wakeRFd     int
+	closed      bool
 	origTermios *unix.Termios
 	parser      *input.Parser
 	events      chan input.Event
 	closeOnce   sync.Once
 	stopChan    chan struct{}
+	wg          sync.WaitGroup
 	sigChan     chan os.Signal
 	outWriter   *bufio.Writer
 	cfg         DriverConfig
@@ -32,19 +41,48 @@ func NewDriver(opts ...DriverOption) (Driver, error) {
 		opt(&cfg)
 	}
 
+	inFd := int(os.Stdin.Fd())
+	outFd := int(os.Stdout.Fd())
+	outWriter := bufio.NewWriterSize(os.Stdout, 32768)
+	var ttyFile *os.File
+
+	_, inErr := unix.IoctlGetTermios(inFd, tcgets)
+	_, outErr := unix.IoctlGetTermios(outFd, tcgets)
+	if inErr != nil || outErr != nil {
+		if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+			ttyFile = tty
+			if inErr != nil {
+				inFd = int(tty.Fd())
+			}
+			if outErr != nil {
+				outFd = int(tty.Fd())
+				outWriter = bufio.NewWriterSize(tty, 32768)
+			}
+		}
+	}
+
 	return &unixDriver{
+		inFd:      inFd,
+		outFd:     outFd,
+		ttyFile:   ttyFile,
+		wakeRFd:   -1,
 		parser:    input.NewParser(),
 		events:    make(chan input.Event, 256),
 		stopChan:  make(chan struct{}),
 		sigChan:   make(chan os.Signal, 4),
-		outWriter: bufio.NewWriterSize(os.Stdout, 32768),
+		outWriter: outWriter,
 		cfg:       cfg,
 	}, nil
 }
 
 func (d *unixDriver) Init() error {
-	fd := int(os.Stdin.Fd())
-	termios, err := unix.IoctlGetTermios(fd, tcgets)
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+
+	termios, err := unix.IoctlGetTermios(d.inFd, tcgets)
 	if err == nil {
 		d.origTermios = termios
 		raw := *termios
@@ -58,8 +96,19 @@ func (d *unixDriver) Init() error {
 		raw.Cc[unix.VMIN] = 1
 		raw.Cc[unix.VTIME] = 0
 
-		_ = unix.IoctlSetTermios(fd, tcsets, &raw)
+		_ = unix.IoctlSetTermios(d.inFd, tcsets, &raw)
 	}
+
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		d.mu.Unlock()
+		return err
+	}
+	d.wakeR = wakeR
+	d.wakeW = wakeW
+	d.wakeRFd = int(wakeR.Fd())
+	d.wg.Add(2)
+	d.mu.Unlock()
 
 	// Register teardown hook
 	RegisterTeardown(func() {
@@ -70,12 +119,13 @@ func (d *unixDriver) Init() error {
 	signal.Notify(d.sigChan, syscall.SIGWINCH)
 	go d.signalLoop()
 
-	// Enter alternate screen, clear screen, hide cursor, disable auto-wrap, enable mouse & bracketed paste
+	// Enter alternate screen, clear screen, hide cursor, disable auto-wrap, enable mouse, focus tracking & bracketed paste
 	initSeq := "\x1b[?1049h" +
 		"\x1b[2J\x1b[H" +
 		"\x1b[?25l" +
 		"\x1b[?7l" + // Disable line auto-wrap (DECAWM)
 		"\x1b[?1000h\x1b[?1003h\x1b[?1006h" +
+		"\x1b[?1004h" +
 		"\x1b[?2004h"
 
 	if !d.cfg.DisableKitty {
@@ -96,8 +146,9 @@ func (d *unixDriver) Close() error {
 		close(d.stopChan)
 		signal.Stop(d.sigChan)
 
-		// Restore normal screen, show cursor, re-enable auto-wrap, disable mouse
+		// Restore normal screen, show cursor, re-enable auto-wrap, disable mouse, disable focus
 		exitSeq := "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l" +
+			"\x1b[?1004l" +
 			"\x1b[?2004l" +
 			"\x1b[?7h" // Re-enable auto-wrap
 
@@ -111,17 +162,53 @@ func (d *unixDriver) Close() error {
 		_, _ = d.outWriter.WriteString(exitSeq)
 		_ = d.outWriter.Flush()
 
-		if d.origTermios != nil {
-			_ = unix.IoctlSetTermios(int(os.Stdin.Fd()), tcsets, d.origTermios)
+		d.mu.Lock()
+		d.closed = true
+		inFd := d.inFd
+		origTermios := d.origTermios
+		wakeW := d.wakeW
+		wakeR := d.wakeR
+		ttyFile := d.ttyFile
+		d.wakeW = nil
+		d.wakeR = nil
+		d.ttyFile = nil
+		d.inFd = -1
+		d.outFd = -1
+		d.wakeRFd = -1
+		d.mu.Unlock()
+
+		if origTermios != nil && inFd >= 0 {
+			_ = unix.IoctlSetTermios(inFd, tcsets, origTermios)
+		}
+
+		if wakeW != nil {
+			_, _ = wakeW.Write([]byte{1})
+			_ = wakeW.Close()
+		}
+
+		d.wg.Wait()
+
+		if wakeR != nil {
+			_ = wakeR.Close()
+		}
+		if ttyFile != nil {
+			_ = ttyFile.Close()
 		}
 	})
 	return nil
 }
 
 func (d *unixDriver) Size() (int, int, error) {
-	ws, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
-	if err == nil && ws.Col > 0 && ws.Row > 0 {
-		return int(ws.Col), int(ws.Row), nil
+	d.mu.Lock()
+	outFd := d.outFd
+	closed := d.closed
+	d.mu.Unlock()
+
+	if !closed && outFd >= 0 {
+		ws, err := unix.IoctlGetWinsize(outFd, unix.TIOCGWINSZ)
+		if err == nil && ws.Col > 0 && ws.Row > 0 {
+			return int(ws.Col), int(ws.Row), nil
+		}
 	}
 	return 80, 24, nil
 }
@@ -139,6 +226,7 @@ func (d *unixDriver) Flush() error {
 }
 
 func (d *unixDriver) signalLoop() {
+	defer d.wg.Done()
 	for {
 		select {
 		case <-d.stopChan:
@@ -146,10 +234,14 @@ func (d *unixDriver) signalLoop() {
 		case <-d.sigChan:
 			w, h, err := d.Size()
 			if err == nil {
-				d.events <- input.Event{
+				select {
+				case d.events <- input.Event{
 					Type:   input.EventResize,
 					Width:  w,
 					Height: h,
+				}:
+				case <-d.stopChan:
+					return
 				}
 			}
 		}
@@ -157,14 +249,56 @@ func (d *unixDriver) signalLoop() {
 }
 
 func (d *unixDriver) readLoop() {
+	defer d.wg.Done()
+
+	d.mu.Lock()
+	inFd := d.inFd
+	wakeRFd := d.wakeRFd
+	d.mu.Unlock()
+
+	if inFd < 0 || wakeRFd < 0 {
+		return
+	}
+
 	buf := make([]byte, 1024)
+	fds := []unix.PollFd{
+		{Fd: int32(inFd), Events: unix.POLLIN},
+		{Fd: int32(wakeRFd), Events: unix.POLLIN},
+	}
+
 	for {
 		select {
 		case <-d.stopChan:
 			return
 		default:
-			n, err := os.Stdin.Read(buf)
-			if err != nil || n == 0 {
+		}
+
+		fds[0].Revents = 0
+		fds[1].Revents = 0
+
+		_, err := unix.Poll(fds, -1)
+		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			return
+		}
+
+		if fds[1].Revents != 0 {
+			return
+		}
+		if fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+			return
+		}
+		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0 {
+			n, err := unix.Read(inFd, buf)
+			if err != nil {
+				if err == unix.EINTR || err == unix.EAGAIN {
+					continue
+				}
+				return
+			}
+			if n == 0 {
 				return
 			}
 			d.parser.Parse(buf[:n], func(ev input.Event) {

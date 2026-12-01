@@ -67,3 +67,28 @@ func execBatch(cmds []Cmd, send func(Msg)) {
 		}(cmd)
 	}
 }
+
+// execSequence executes sequence commands sequentially in a dedicated goroutine,
+// exiting early if stopChan is closed.
+func execSequence(cmds []Cmd, send func(Msg), stopChan <-chan struct{}) {
+	go func() {
+		for _, cmd := range cmds {
+			select {
+			case <-stopChan:
+				return
+			default:
+			}
+			if cmd == nil {
+				continue
+			}
+			if msg := cmd(); msg != nil {
+				select {
+				case <-stopChan:
+					return
+				default:
+				}
+				send(msg)
+			}
+		}
+	}()
+}
