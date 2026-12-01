@@ -19,6 +19,7 @@ type ImageWidget struct {
 	img       image.Image
 	scaleMode ScaleMode
 	proto     Protocol
+	protoSet  bool
 	filePath  string
 	err       error
 }
@@ -103,6 +104,7 @@ func (w *ImageWidget) SetProtocol(proto Protocol) *ImageWidget {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.proto = proto
+	w.protoSet = true
 	return w
 }
 
@@ -112,10 +114,11 @@ func (w *ImageWidget) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	img := w.img
 	mode := w.scaleMode
 	proto := w.proto
+	protoSet := w.protoSet
 	err := w.err
 	w.mu.RUnlock()
 
-	if area.IsEmpty() {
+	if buf == nil || area.IsEmpty() {
 		return
 	}
 
@@ -128,11 +131,54 @@ func (w *ImageWidget) Draw(buf *buffer.Buffer, area buffer.Rect) {
 		return
 	}
 
-	if proto == ProtoBraille {
+	if !protoSet {
+		proto = DetectProtocol()
+	}
+	renderImageByProtocol(buf, area, img, mode, proto)
+}
+
+func renderImageByProtocol(buf *buffer.Buffer, area buffer.Rect, img image.Image, mode ScaleMode, proto Protocol) {
+	switch proto {
+	case ProtoKitty:
+		if payload := NewKittyEncoder().EncodeInRect(img, area.Width, area.Height); len(payload) > 0 {
+			buf.AddGraphic(buffer.GraphicCommand{
+				X:       area.X,
+				Y:       area.Y,
+				Width:   area.Width,
+				Height:  area.Height,
+				Payload: payload,
+			})
+			return
+		}
+	case ProtoITerm2:
+		preserveAspect := mode != ScaleStretch
+		if payload := NewITerm2Encoder().EncodeInRect(img, area.Width, area.Height, preserveAspect); len(payload) > 0 {
+			buf.AddGraphic(buffer.GraphicCommand{
+				X:       area.X,
+				Y:       area.Y,
+				Width:   area.Width,
+				Height:  area.Height,
+				Payload: payload,
+			})
+			return
+		}
+	case ProtoSixel:
+		if payload := NewSixelEncoder().Encode(img); len(payload) > 0 {
+			buf.AddGraphic(buffer.GraphicCommand{
+				X:       area.X,
+				Y:       area.Y,
+				Width:   area.Width,
+				Height:  area.Height,
+				Payload: payload,
+			})
+			return
+		}
+	case ProtoBraille:
 		br := NewBrailleRenderer()
 		br.Dithering = true
 		br.DrawImage(buf, area, img)
-	} else {
-		RenderHalfBlock(buf, area, img, mode)
+		return
 	}
+
+	RenderHalfBlock(buf, area, img, mode)
 }

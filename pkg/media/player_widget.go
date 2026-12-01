@@ -3,6 +3,7 @@ package media
 import (
 	"fmt"
 	"image"
+	"image/draw"
 	"image/gif"
 	"io"
 	"os"
@@ -26,6 +27,7 @@ type VideoPlayerWidget struct {
 	loop         bool
 	scaleMode    ScaleMode
 	proto        Protocol
+	protoSet     bool
 
 	filePath string
 	err      error
@@ -73,17 +75,72 @@ func (p *VideoPlayerWidget) LoadGIFReader(r io.Reader, label string) error {
 		return fmt.Errorf("decode gif %s: %w", label, err)
 	}
 
+	canvasW, canvasH := g.Config.Width, g.Config.Height
+	if canvasW <= 0 || canvasH <= 0 {
+		for _, f := range g.Image {
+			b := f.Bounds()
+			if b.Max.X > canvasW {
+				canvasW = b.Max.X
+			}
+			if b.Max.Y > canvasH {
+				canvasH = b.Max.Y
+			}
+		}
+	}
+
 	frames := make([]image.Image, len(g.Image))
 	delays := make([]time.Duration, len(g.Image))
 
-	for i, frame := range g.Image {
-		frames[i] = frame
-		// gif.Delay is in 100ths of a second (10ms units)
-		delayMs := g.Delay[i] * 10
-		if delayMs <= 0 {
-			delayMs = 100 // Default to 10 FPS (100ms) if zero
+	if canvasW > 0 && canvasH > 0 {
+		canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
+		var prevCanvas *image.RGBA
+
+		for i, frame := range g.Image {
+			disposal := byte(gif.DisposalNone)
+			if i < len(g.Disposal) {
+				disposal = g.Disposal[i]
+			}
+
+			frameBounds := frame.Bounds().Intersect(canvas.Bounds())
+
+			if disposal == gif.DisposalPrevious {
+				if prevCanvas == nil {
+					prevCanvas = image.NewRGBA(canvas.Bounds())
+				}
+				copy(prevCanvas.Pix, canvas.Pix)
+			}
+
+			if !frameBounds.Empty() {
+				draw.Draw(canvas, frameBounds, frame, frameBounds.Min, draw.Over)
+			}
+
+			composed := image.NewRGBA(canvas.Bounds())
+			copy(composed.Pix, canvas.Pix)
+			frames[i] = composed
+
+			switch disposal {
+			case gif.DisposalBackground:
+				if !frameBounds.Empty() {
+					draw.Draw(canvas, frameBounds, image.Transparent, image.Point{}, draw.Src)
+				}
+			case gif.DisposalPrevious:
+				if prevCanvas != nil {
+					copy(canvas.Pix, prevCanvas.Pix)
+				}
+			case gif.DisposalNone:
+				// Preserve canvas contents for subsequent frames.
+			}
+
+			// gif.Delay is in 100ths of a second (10ms units)
+			delayMs := 0
+			if i < len(g.Delay) {
+				delayMs = g.Delay[i] * 10
+			}
+			if delayMs <= 0 {
+				delayMs = 100 // Default to 10 FPS (100ms) if zero
+			}
+			delays[i] = time.Duration(delayMs) * time.Millisecond
 		}
-		delays[i] = time.Duration(delayMs) * time.Millisecond
 	}
 
 	p.mu.Lock()
@@ -239,16 +296,18 @@ func (p *VideoPlayerWidget) SetProtocol(proto Protocol) *VideoPlayerWidget {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.proto = proto
+	p.protoSet = true
 	return p
 }
 
-// Draw renders the active frame into the target buffer rectangle using TrueColor half-blocks.
+// Draw renders the active frame into the target buffer rectangle using the active graphics protocol.
 func (p *VideoPlayerWidget) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	p.mu.RLock()
 	total := len(p.frames)
 	cur := p.currentFrame
 	mode := p.scaleMode
 	proto := p.proto
+	protoSet := p.protoSet
 	err := p.err
 	var curImg image.Image
 	if total > 0 && cur >= 0 && cur < total {
@@ -256,7 +315,7 @@ func (p *VideoPlayerWidget) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	}
 	p.mu.RUnlock()
 
-	if area.IsEmpty() {
+	if buf == nil || area.IsEmpty() {
 		return
 	}
 
@@ -270,11 +329,8 @@ func (p *VideoPlayerWidget) Draw(buf *buffer.Buffer, area buffer.Rect) {
 		return
 	}
 
-	if proto == ProtoBraille {
-		br := NewBrailleRenderer()
-		br.Dithering = true
-		br.DrawImage(buf, area, curImg)
-	} else {
-		RenderHalfBlock(buf, area, curImg, mode)
+	if !protoSet {
+		proto = DetectProtocol()
 	}
+	renderImageByProtocol(buf, area, curImg, mode, proto)
 }

@@ -2,7 +2,7 @@ package media
 
 import (
 	"image"
-	"image/color"
+	"image/draw"
 	"math"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
@@ -38,67 +38,42 @@ func RenderHalfBlock(buf *buffer.Buffer, area buffer.Rect, img image.Image, mode
 	renderer.DrawImage(buf, area, img, mode)
 }
 
-// sampleAreaAvg returns the average RGBA color of all source pixels mapping to destination (dstX, dstY).
-func sampleAreaAvg(img image.Image, srcX0, srcY0, srcX1, srcY1 float64) (uint8, uint8, uint8) {
-	bounds := img.Bounds()
+// sampleAreaAvgFast returns the average RGB color of all source pixels mapping to destination.
+func sampleAreaAvgFast(pr *pixelReader, srcX0, srcY0, srcX1, srcY1 float64) (uint8, uint8, uint8) {
+	bounds := pr.bounds
 	x0 := max(int(srcX0), bounds.Min.X)
 	y0 := max(int(srcY0), bounds.Min.Y)
 	x1 := min(int(math.Ceil(srcX1)), bounds.Max.X)
 	y1 := min(int(math.Ceil(srcY1)), bounds.Max.Y)
 
 	if x0 >= x1 || y0 >= y1 {
-		r, g, b, _ := img.At(max(bounds.Min.X, min(int(srcX0), bounds.Max.X-1)), max(bounds.Min.Y, min(int(srcY0), bounds.Max.Y-1))).RGBA()
-		return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)
+		cx := max(bounds.Min.X, min(int(srcX0), bounds.Max.X-1))
+		cy := max(bounds.Min.Y, min(int(srcY0), bounds.Max.Y-1))
+		return pr.rgbAt(cx, cy)
 	}
 
-	var rSum, gSum, bSum float64
-	count := 0
+	var rSum, gSum, bSum, count uint64
 	for py := y0; py < y1; py++ {
 		for px := x0; px < x1; px++ {
-			r, g, b, _ := img.At(px, py).RGBA()
-			rSum += float64(r >> 8)
-			gSum += float64(g >> 8)
-			bSum += float64(b >> 8)
+			r, g, b := pr.rgbAt(px, py)
+			rSum += uint64(r)
+			gSum += uint64(g)
+			bSum += uint64(b)
 			count++
 		}
 	}
 	if count == 0 {
 		return 0, 0, 0
 	}
-	return uint8(rSum / float64(count)), uint8(gSum / float64(count)), uint8(bSum / float64(count))
+	return uint8(rSum / count), uint8(gSum / count), uint8(bSum / count)
 }
 
-// sampleBilinear returns bilinearly interpolated color at fractional source coordinates.
-func sampleBilinear(img image.Image, sx, sy float64) (uint8, uint8, uint8) {
-	bounds := img.Bounds()
-	x0 := int(math.Floor(sx))
-	y0 := int(math.Floor(sy))
-	x1 := x0 + 1
-	y1 := y0 + 1
-
-	fx := sx - float64(x0)
-	fy := sy - float64(y0)
-
-	clampX := func(x int) int { return max(bounds.Min.X, min(x, bounds.Max.X-1)) }
-	clampY := func(y int) int { return max(bounds.Min.Y, min(y, bounds.Max.Y-1)) }
-
-	getC := func(x, y int) (float64, float64, float64) {
-		r, g, b, _ := img.At(clampX(x), clampY(y)).RGBA()
-		return float64(r >> 8), float64(g >> 8), float64(b >> 8)
-	}
-
-	r00, g00, b00 := getC(x0, y0)
-	r10, g10, b10 := getC(x1, y0)
-	r01, g01, b01 := getC(x0, y1)
-	r11, g11, b11 := getC(x1, y1)
-
-	lerp := func(a, b, t float64) float64 { return a*(1-t) + b*t }
-
-	r := lerp(lerp(r00, r10, fx), lerp(r01, r11, fx), fy)
-	g := lerp(lerp(g00, g10, fx), lerp(g01, g11, fx), fy)
-	b := lerp(lerp(b00, b10, fx), lerp(b01, b11, fx), fy)
-
-	return uint8(max(0, min(255, r))), uint8(max(0, min(255, g))), uint8(max(0, min(255, b)))
+// sampleNearestFast returns the nearest source pixel color at fractional coordinates.
+func sampleNearestFast(pr *pixelReader, sx, sy float64) (uint8, uint8, uint8) {
+	bounds := pr.bounds
+	px := max(bounds.Min.X, min(int(sx), bounds.Max.X-1))
+	py := max(bounds.Min.Y, min(int(sy), bounds.Max.Y-1))
+	return pr.rgbAt(px, py)
 }
 
 // DrawImage renders an image.Image into the destination buffer area using 24-bit TrueColor
@@ -108,7 +83,8 @@ func (r *HalfBlockRenderer) DrawImage(buf *buffer.Buffer, area buffer.Rect, img 
 		return
 	}
 
-	bounds := img.Bounds()
+	pr := newPixelReader(img)
+	bounds := pr.bounds
 	imgW := bounds.Dx()
 	imgH := bounds.Dy()
 	if imgW <= 0 || imgH <= 0 {
@@ -175,21 +151,20 @@ func (r *HalfBlockRenderer) DrawImage(buf *buffer.Buffer, area buffer.Rect, img 
 			return 0, 0, 0, false
 		}
 
-		if scaleX < 1.0 || scaleY < 1.0 {
+		if scaleX > 1.0 || scaleY > 1.0 {
 			// Downscaling: use area average
 			srcX0 := float64(bounds.Min.X) + float64(x)*scaleX
 			srcY0 := float64(bounds.Min.Y) + float64(y)*scaleY
 			srcX1 := float64(bounds.Min.X) + float64(x+1)*scaleX
 			srcY1 := float64(bounds.Min.Y) + float64(y+1)*scaleY
-			r, g, b := sampleAreaAvg(img, srcX0, srcY0, srcX1, srcY1)
-			return r, g, b, true
-		} else {
-			// Upscaling: use bilinear with center alignment
-			srcX := float64(bounds.Min.X) + (float64(x)+0.5)*scaleX - 0.5
-			srcY := float64(bounds.Min.Y) + (float64(y)+0.5)*scaleY - 0.5
-			r, g, b := sampleBilinear(img, srcX, srcY)
+			r, g, b := sampleAreaAvgFast(&pr, srcX0, srcY0, srcX1, srcY1)
 			return r, g, b, true
 		}
+		// Upscaling or 1:1: use direct/nearest sampling
+		srcX := float64(bounds.Min.X) + (float64(x)+0.5)*scaleX
+		srcY := float64(bounds.Min.Y) + (float64(y)+0.5)*scaleY
+		r, g, b := sampleNearestFast(&pr, srcX, srcY)
+		return r, g, b, true
 	}
 
 	for row := 0; row < area.Height; row++ {
@@ -258,16 +233,14 @@ func (r *HalfBlockRenderer) DrawImage(buf *buffer.Buffer, area buffer.Rect, img 
 
 // ConvertToRGBA ensures an image is in fast *image.RGBA format.
 func ConvertToRGBA(src image.Image) *image.RGBA {
+	if src == nil {
+		return nil
+	}
 	if rgba, ok := src.(*image.RGBA); ok {
 		return rgba
 	}
 	b := src.Bounds()
 	dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-	for y := b.Min.Y; y < b.Max.Y; y++ {
-		for x := b.Min.X; x < b.Max.X; x++ {
-			c := color.RGBAModel.Convert(src.At(x, y)).(color.RGBA)
-			dst.SetRGBA(x-b.Min.X, y-b.Min.Y, c)
-		}
-	}
+	draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Src)
 	return dst
 }

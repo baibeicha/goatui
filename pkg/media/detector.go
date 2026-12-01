@@ -41,22 +41,30 @@ func (p Protocol) String() string {
 }
 
 var (
-	detectOnce      sync.Once
-	currentProtocol Protocol = ProtoHalfBlock
-	protocolMu      sync.RWMutex
+	protocolMu       sync.RWMutex
+	currentProtocol  Protocol = ProtoHalfBlock
+	protocolResolved bool
 )
 
 // DetectProtocol performs single-pass capability detection to select the best available
 // graphics protocol supported by the host terminal. Evaluation order is strictly:
 // Kitty -> iTerm2 -> Sixel -> Half-Block TrueColor -> Braille.
-// Once evaluated, the result is cached for the lifetime of the process.
+// Once evaluated (or explicitly overridden via SetProtocol), the result is cached.
 func DetectProtocol() Protocol {
-	detectOnce.Do(func() {
-		currentProtocol = evaluateCapabilities()
-	})
-
 	protocolMu.RLock()
-	defer protocolMu.RUnlock()
+	if protocolResolved {
+		p := currentProtocol
+		protocolMu.RUnlock()
+		return p
+	}
+	protocolMu.RUnlock()
+
+	protocolMu.Lock()
+	defer protocolMu.Unlock()
+	if !protocolResolved {
+		currentProtocol = evaluateCapabilities()
+		protocolResolved = true
+	}
 	return currentProtocol
 }
 
@@ -70,6 +78,14 @@ func SetProtocol(p Protocol) {
 	protocolMu.Lock()
 	defer protocolMu.Unlock()
 	currentProtocol = p
+	protocolResolved = true
+}
+
+func resetProtocolForTest() {
+	protocolMu.Lock()
+	defer protocolMu.Unlock()
+	currentProtocol = ProtoHalfBlock
+	protocolResolved = false
 }
 
 // evaluateCapabilities inspects terminal environment variables and capabilities from best to worst.
