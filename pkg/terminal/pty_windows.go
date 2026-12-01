@@ -1,4 +1,4 @@
-﻿//go:build windows
+//go:build windows
 
 package terminal
 
@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +17,11 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+)
+
+var (
+	modkernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	procUpdateProcThreadAttribute = modkernel32.NewProc("UpdateProcThreadAttribute")
 )
 
 type windowsConPTY struct {
@@ -186,8 +192,15 @@ func StartShell(cwd string, cols, rows int) (PTYSession, error) {
 	}
 
 	// In unit test runner (.test.exe), use piped PTY for deterministic execution
-	isTest := flag.Lookup("test.v") != nil || strings.Contains(strings.ToLower(os.Args[0]), "test")
-	if isTest || os.Getenv("TAHR_FORCE_PIPED") != "" {
+	arg0 := strings.ToLower(os.Args[0])
+	isTest := flag.Lookup("test.v") != nil ||
+		strings.HasSuffix(arg0, ".test.exe") ||
+		strings.HasSuffix(arg0, ".test")
+	forcePiped := os.Getenv("GOATUI_FORCE_PIPED")
+	if forcePiped == "" {
+		forcePiped = os.Getenv("TAHR_FORCE_PIPED")
+	}
+	if isTest || forcePiped != "" {
 		if cmdPath, err := exec.LookPath("cmd.exe"); err == nil {
 			shellPath = cmdPath
 		}
@@ -245,17 +258,22 @@ func startConPTY(appPath, cmdLine, cwd string, cols, rows int) (PTYSession, erro
 	}
 	defer attrList.Delete()
 
-	if err := attrList.Update(
-		windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-		unsafe.Pointer(pconsole),
+	r1, _, lastErr := procUpdateProcThreadAttribute.Call(
+		uintptr(unsafe.Pointer(attrList.List())),
+		0,
+		uintptr(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE),
+		uintptr(pconsole),
 		unsafe.Sizeof(pconsole),
-	); err != nil {
+		0,
+		0,
+	)
+	if r1 == 0 {
 		windows.ClosePseudoConsole(pconsole)
 		_ = windows.CloseHandle(inRead)
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
 		_ = windows.CloseHandle(outWrite)
-		return nil, err
+		return nil, lastErr
 	}
 
 	var si windows.StartupInfoEx
@@ -292,6 +310,7 @@ func startConPTY(appPath, cmdLine, cwd string, cols, rows int) (PTYSession, erro
 		&si.StartupInfo,
 		&pi,
 	)
+	runtime.KeepAlive(attrList)
 
 	if err != nil {
 		windows.ClosePseudoConsole(pconsole)

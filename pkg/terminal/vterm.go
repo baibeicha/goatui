@@ -157,30 +157,70 @@ func (v *VTerm) Resize(cols, rows int) {
 		return
 	}
 
-	newScreen := make([][]VTCell, rows)
-	for y := 0; y < rows; y++ {
-		newScreen[y] = make([]VTCell, cols)
-		for x := 0; x < cols; x++ {
-			if y < v.Rows && x < v.Cols {
-				newScreen[y][x] = v.Screen[y][x]
-			} else {
-				newScreen[y][x] = VTCell{Char: ' ', Fg: v.CurFg, Bg: v.CurBg, Attr: cell.AttrNone}
-			}
-		}
+	v.Screen = v.resizeGrid(v.Screen, cols, rows)
+	if v.inAltScreen && v.mainScreen != nil {
+		v.mainScreen = v.resizeGrid(v.mainScreen, cols, rows)
 	}
-
-	v.Screen = newScreen
 	v.Cols = cols
 	v.Rows = rows
 	v.TopMargin = 0
 	v.BottomMargin = rows - 1
 
-	if v.CursorX >= cols {
-		v.CursorX = cols - 1
+	v.CursorX, v.CursorY = v.clampCursor(v.CursorX, v.CursorY)
+	v.SavedX, v.SavedY = v.clampCursor(v.SavedX, v.SavedY)
+	v.altSavedX, v.altSavedY = v.clampCursor(v.altSavedX, v.altSavedY)
+}
+
+func (v *VTerm) resizeGrid(grid [][]VTCell, cols, rows int) [][]VTCell {
+	newGrid := make([][]VTCell, rows)
+	for y := 0; y < rows; y++ {
+		newGrid[y] = make([]VTCell, cols)
+		for x := 0; x < cols; x++ {
+			if y < len(grid) && x < len(grid[y]) {
+				newGrid[y][x] = grid[y][x]
+			} else {
+				newGrid[y][x] = VTCell{Char: ' ', Fg: v.CurFg, Bg: v.CurBg, Attr: cell.AttrNone}
+			}
+		}
 	}
-	if v.CursorY >= rows {
-		v.CursorY = rows - 1
+	return newGrid
+}
+
+func (v *VTerm) clampCursor(x, y int) (int, int) {
+	if x < 0 {
+		x = 0
 	}
+	if x >= v.Cols {
+		x = v.Cols - 1
+	}
+	if y < 0 {
+		y = 0
+	}
+	if y >= v.Rows {
+		y = v.Rows - 1
+	}
+	return x, y
+}
+
+// Size returns the current terminal dimensions (cols, rows).
+func (v *VTerm) Size() (int, int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.Cols, v.Rows
+}
+
+// Cursor returns the current cursor coordinates and visibility.
+func (v *VTerm) Cursor() (int, int, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.CursorX, v.CursorY, v.CursorVisible
+}
+
+// GetScrollOffset returns the current scrollback offset.
+func (v *VTerm) GetScrollOffset() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.ScrollOffset
 }
 
 // Clear resets the screen and clears the scrollback.
@@ -310,8 +350,7 @@ func (v *VTerm) Write(p []byte) (int, error) {
 				v.state = stateGround
 				i++
 			case '8': // Restore cursor
-				v.CursorX = v.SavedX
-				v.CursorY = v.SavedY
+				v.CursorX, v.CursorY = v.clampCursor(v.SavedX, v.SavedY)
 				v.state = stateGround
 				i++
 			case 'M': // Reverse index
@@ -617,8 +656,7 @@ func (v *VTerm) handleCSI(cmd rune) {
 		v.SavedY = v.CursorY
 
 	case 'u': // Restore Cursor
-		v.CursorX = v.SavedX
-		v.CursorY = v.SavedY
+		v.CursorX, v.CursorY = v.clampCursor(v.SavedX, v.SavedY)
 
 	case 'r': // Set Top and Bottom Margins
 		top := v.csiParam(0, 1) - 1
@@ -668,8 +706,7 @@ func (v *VTerm) handleCSI(cmd rune) {
 						v.Screen = v.mainScreen
 						v.mainScreen = nil
 					}
-					v.CursorX = v.altSavedX
-					v.CursorY = v.altSavedY
+					v.CursorX, v.CursorY = v.clampCursor(v.altSavedX, v.altSavedY)
 				}
 			}
 		}
@@ -809,14 +846,22 @@ func (v *VTerm) Render(buf *buffer.Buffer, startX, startY, width, height int, de
 				}
 			}
 
-			// Render active cursor cell
-			if focused && v.CursorVisible && v.ScrollOffset == 0 {
-				if r == v.CursorY && c == v.CursorX {
-					attr ^= cell.AttrReverse
-					if char == ' ' {
-						char = ' '
+			isCursor := focused && v.CursorVisible && v.ScrollOffset == 0 && r == v.CursorY && c == v.CursorX
+
+			// Do not overwrite wide-char continuation cells (Width == 0) with ' '.
+			if char == ' ' && !isCursor {
+				if existing := buf.Cell(screenX, screenY); existing != nil && existing.Width == 0 {
+					if c > 0 {
+						if prev := buf.Cell(screenX-1, screenY); prev != nil && prev.Width == 2 {
+							continue
+						}
 					}
 				}
+			}
+
+			// Render active cursor cell
+			if isCursor {
+				attr ^= cell.AttrReverse
 			}
 
 			buf.SetRune(screenX, screenY, char, fg, bg, attr)
