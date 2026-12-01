@@ -14,6 +14,8 @@ import (
 	"github.com/baibeicha/goatui/pkg/services/network"
 	"github.com/baibeicha/goatui/pkg/style"
 	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/goatui/pkg/terminal"
+	"github.com/baibeicha/goatui/pkg/testkit"
 	"github.com/baibeicha/goatui/pkg/theme"
 	"github.com/baibeicha/goatui/pkg/ui"
 	"github.com/baibeicha/goatui/pkg/validation"
@@ -67,16 +69,28 @@ type (
 	Spinner           = widgets.Spinner
 	SpinnerType       = widgets.SpinnerType
 	TextInput         = widgets.TextInput
+	TextArea          = widgets.TextArea
 	EchoMode          = widgets.EchoMode
 	Gauge             = widgets.Gauge
 	Sparkline         = widgets.Sparkline
 	BrailleCanvas     = widgets.BrailleCanvas
+	MarkdownRenderer  = widgets.MarkdownRenderer
+	MarkdownStyle     = widgets.MarkdownStyle
+	DataGridWidget    = widgets.DataGridWidget
+	DataGridColumn    = widgets.DataGridColumn
+	DataGridTheme     = widgets.DataGridTheme
+	ColorPickerModal  = widgets.ColorPickerModal
+	ColorPickerTheme  = widgets.ColorPickerTheme
 
 	// Declarative UI & Rich Text Types
 	Span         = ui.Span
 	Line         = ui.Line
 	View         = ui.View
 	ViewFunc     = ui.ViewFunc
+	Container    = ui.Container
+	DividerView  = ui.DividerView
+	ButtonView   = ui.ButtonView
+	ScrollView   = ui.ScrollView
 	LayoutItem   = ui.LayoutItem
 	Card         = ui.Card
 	StatCard     = ui.StatCard
@@ -153,7 +167,18 @@ type (
 	ImageWidget       = media.ImageWidget
 	VideoPlayerWidget = media.VideoPlayerWidget
 	BrailleRenderer   = media.BrailleRenderer
+	HalfBlockRenderer = media.HalfBlockRenderer
 	SixelEncoder      = media.SixelEncoder
+	KittyEncoder      = media.KittyEncoder
+	ITerm2Encoder     = media.ITerm2Encoder
+
+	// Terminal Emulator & PTY Types
+	VTerm          = terminal.VTerm
+	PTYSession     = terminal.PTYSession
+	TerminalWidget = terminal.TerminalWidget
+
+	// Headless Testing Types
+	ScreenHarness = testkit.ScreenHarness
 
 	// Service Types
 	FileExplorerScreen = explorer.FileExplorerScreen
@@ -219,6 +244,8 @@ type (
 	BlurMsg       = tea.BlurMsg
 	QuitMsg       = tea.QuitMsg
 	KittyModeMsg  = tea.KittyModeMsg
+	Focusable     = tea.Focusable
+	FocusManager  = tea.FocusManager
 )
 
 // Driver & Events
@@ -469,6 +496,8 @@ var (
 	NewProgram     = tea.NewProgram
 	WithDriver     = tea.WithDriver
 	WithCatchCtrlC = tea.WithCatchCtrlC
+	WithFPS        = tea.WithFPS
+	NewFocusManager = tea.NewFocusManager
 	Batch          = tea.Batch
 	Sequence       = tea.Sequence
 	Tick           = tea.Tick
@@ -499,6 +528,8 @@ var (
 	Fixed           = layout.Fixed
 	Percent         = layout.Percent
 	Flex            = layout.Flex
+	FlexMin         = layout.FlexMin
+	FlexBounded     = layout.FlexBounded
 	Min             = layout.Min
 	Max             = layout.Max
 	Ratio           = layout.Ratio
@@ -524,9 +555,16 @@ var (
 	NewCheckbox                = widgets.NewCheckbox
 	NewCheckboxGroup           = widgets.NewCheckboxGroup
 	NewTextInput               = widgets.NewTextInput
+	NewTextArea                = widgets.NewTextArea
 	NewGauge                   = widgets.NewGauge
 	NewSparkline               = widgets.NewSparkline
 	NewBrailleCanvas           = widgets.NewBrailleCanvas
+	NewMarkdownRenderer        = widgets.NewMarkdownRenderer
+	DefaultMarkdownStyle       = widgets.DefaultMarkdownStyle
+	NewDataGridWidget          = widgets.NewDataGridWidget
+	DefaultDataGridTheme       = widgets.DefaultDataGridTheme
+	NewColorPickerModal        = widgets.NewColorPickerModal
+	DefaultColorPickerTheme    = widgets.DefaultColorPickerTheme
 	RenderCellText             = widgets.RenderCellText
 	NewRadioButton             = widgets.NewRadioButton
 	NewRadioGroup              = widgets.NewRadioGroup
@@ -567,6 +605,7 @@ var (
 	NewBadge        = ui.NewBadge
 	NewKeyHints     = ui.NewKeyHints
 	NewToastManager = ui.NewToastManager
+	NewScrollView   = ui.NewScrollView
 	NewRenderStream = ui.NewRenderStream
 	NewFrameArena   = tea.NewFrameArena
 
@@ -583,6 +622,7 @@ var (
 	RuleIntRange     = validation.IntRange
 	RuleFloatRange   = validation.FloatRange
 	RuleRegex        = validation.Regex
+	TryRegex         = validation.TryRegex
 	RuleEmail        = validation.Email
 	RuleURL          = validation.URL
 	RuleNumeric      = validation.Numeric
@@ -618,9 +658,10 @@ var (
 	SwitchTheme     = theme.SwitchTheme
 	DraculaTheme    = theme.Dracula
 	CatppuccinTheme = theme.CatppuccinMocha
-	NordTheme       = theme.Nord
-	MonokaiTheme    = theme.Monokai
-	GoatDarkTheme   = theme.GoatDark
+	NordTheme        = theme.Nord
+	MonokaiTheme     = theme.Monokai
+	SynodicDarkTheme = theme.SynodicDark
+	GoatDarkTheme    = theme.GoatDark
 	CyberpunkTheme  = theme.Cyberpunk
 	MatrixTheme     = theme.Matrix
 	ForestTheme     = theme.Forest
@@ -670,16 +711,28 @@ var (
 	EaseInOutBounce  = animation.EaseInOutBounce
 
 	// Media Constructors & Protocol Detection
-	DetectProtocol     = media.DetectProtocol
-	CurrentProtocol    = media.CurrentProtocol
-	SetMediaProtocol   = media.SetProtocol
-	RenderHalfBlock    = media.RenderHalfBlock
-	NewBrailleRenderer = media.NewBrailleRenderer
-	NewSixelEncoder    = media.NewSixelEncoder
-	NewImageWidget     = media.NewImageWidget
-	NewImageFromFile   = media.NewImageWidgetFromFile
-	NewVideoPlayer     = media.NewVideoPlayer
-	NewVideoFromGIF    = media.NewVideoPlayerFromGIF
+	DetectProtocol       = media.DetectProtocol
+	CurrentProtocol      = media.CurrentProtocol
+	SetMediaProtocol     = media.SetProtocol
+	RenderHalfBlock      = media.RenderHalfBlock
+	NewHalfBlockRenderer = media.NewHalfBlockRenderer
+	NewBrailleRenderer   = media.NewBrailleRenderer
+	NewSixelEncoder      = media.NewSixelEncoder
+	NewKittyEncoder      = media.NewKittyEncoder
+	NewITerm2Encoder     = media.NewITerm2Encoder
+	NewImageWidget       = media.NewImageWidget
+	NewImageFromFile     = media.NewImageWidgetFromFile
+	NewVideoPlayer       = media.NewVideoPlayer
+	NewVideoFromGIF      = media.NewVideoPlayerFromGIF
+
+	// Terminal Emulator & PTY Constructors
+	NewVTerm          = terminal.NewVTerm
+	StartShell        = terminal.StartShell
+	KeyToVT           = terminal.KeyToVT
+	NewTerminalWidget = terminal.NewTerminalWidget
+
+	// Headless Testing Constructors
+	NewScreenHarness = testkit.NewScreenHarness
 
 	// Services: File Explorer & Network
 	NewFileExplorerScreen = explorer.NewFileExplorerScreen

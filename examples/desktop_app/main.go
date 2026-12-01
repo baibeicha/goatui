@@ -540,9 +540,7 @@ func (d *ProcessDetailScreen) Update(msg tea.Msg) (goatui.Screen, tea.Cmd) {
 						}
 					}
 				},
-				func() tea.Cmd {
-					return func() tea.Msg { return goatui.CloseModalMsg{} }
-				},
+				nil,
 			)
 			return d, func() tea.Msg {
 				return goatui.ShowModalMsg{Modal: confirmModal}
@@ -713,9 +711,7 @@ func (s *SettingsScreen) Update(msg tea.Msg) (goatui.Screen, tea.Cmd) {
 			return s, nil
 		case 'm', 'M':
 			// Trigger test modal
-			alert := goatui.NewAlertModal("Settings Alert", "Configuration updated successfully!", func() tea.Cmd {
-				return func() tea.Msg { return goatui.CloseModalMsg{} }
-			})
+			alert := goatui.NewAlertModal("Settings Alert", "Configuration updated successfully!", nil)
 			return s, func() tea.Msg { return goatui.ShowModalMsg{Modal: alert} }
 		}
 	}
@@ -891,16 +887,10 @@ func (s *FilesScreen) Update(msg tea.Msg) (goatui.Screen, tea.Cmd) {
 						"Folder name:",
 						"new_folder",
 						func(name string) tea.Cmd {
-							return func() tea.Msg {
-								s.explorer.CreateNewFolder(name)
-								return goatui.CloseModalMsg{}
-							}
+							s.explorer.CreateNewFolder(name)
+							return nil
 						},
-						func() tea.Cmd {
-							return func() tea.Msg {
-								return goatui.CloseModalMsg{}
-							}
-						},
+						nil,
 					),
 				}
 			}
@@ -1477,11 +1467,7 @@ func main() {
 		Title:       "modal:confirm",
 		Description: "Open sample Confirmation Modal",
 		Action: func() tea.Cmd {
-			modal := goatui.NewConfirmModal("Sample Confirmation", "Execute system diagnostics now?", func() tea.Cmd {
-				return func() tea.Msg { return goatui.CloseModalMsg{} }
-			}, func() tea.Cmd {
-				return func() tea.Msg { return goatui.CloseModalMsg{} }
-			})
+			modal := goatui.NewConfirmModal("Sample Confirmation", "Execute system diagnostics now?", nil, nil)
 			return func() tea.Msg { return goatui.ShowModalMsg{Modal: modal} }
 		},
 	})

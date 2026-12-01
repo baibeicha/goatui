@@ -114,3 +114,129 @@ func TestGoatUIExports(t *testing.T) {
 		t.Errorf("expected non-zero modifier constants")
 	}
 }
+
+func TestGoatUINewFacadeExports(t *testing.T) {
+	// SynodicDarkTheme
+	if goatui.SynodicDarkTheme.Name != "Synodic Dark" {
+		t.Errorf("expected Synodic Dark theme, got %q", goatui.SynodicDarkTheme.Name)
+	}
+
+	// Terminal & VTerm exports
+	vt := goatui.NewVTerm(80, 24)
+	if vt == nil {
+		t.Fatal("expected VTerm != nil")
+	}
+	var _ *goatui.VTerm = vt
+	var _ goatui.PTYSession
+	_ = goatui.StartShell
+	if seq := goatui.KeyToVT(goatui.Key{Type: goatui.KeyEnter}); len(seq) == 0 {
+		t.Fatal("expected KeyToVT(KeyEnter) to return non-empty sequence")
+	}
+	tw := goatui.NewTerminalWidget(80, 24)
+	if tw == nil {
+		t.Fatal("expected TerminalWidget != nil")
+	}
+	var _ *goatui.TerminalWidget = tw
+
+	// MarkdownRenderer
+	mdStyle := goatui.DefaultMarkdownStyle()
+	var _ goatui.MarkdownStyle = mdStyle
+	mr := goatui.NewMarkdownRenderer("# Hello\nWorld")
+	if mr == nil || len(mr.Lines) == 0 {
+		t.Fatal("expected MarkdownRenderer with parsed lines")
+	}
+	var _ *goatui.MarkdownRenderer = mr
+
+	// DataGridWidget
+	dgTheme := goatui.DefaultDataGridTheme()
+	var _ goatui.DataGridTheme = dgTheme
+	cols := []goatui.DataGridColumn{{Name: "id", DataType: "int", IsPK: true}}
+	dg := goatui.NewDataGridWidget("users", cols, [][]string{{"1"}})
+	if dg == nil || len(dg.Columns) != 1 {
+		t.Fatal("expected DataGridWidget with 1 column")
+	}
+	var _ *goatui.DataGridWidget = dg
+
+	// ColorPickerModal
+	cpTheme := goatui.DefaultColorPickerTheme()
+	var _ goatui.ColorPickerTheme = cpTheme
+	cp := goatui.NewColorPickerModal()
+	if cp == nil {
+		t.Fatal("expected ColorPickerModal != nil")
+	}
+	var _ *goatui.ColorPickerModal = cp
+
+	// Media renderers & encoders
+	hb := goatui.NewHalfBlockRenderer()
+	if hb == nil {
+		t.Fatal("expected HalfBlockRenderer != nil")
+	}
+	var _ *goatui.HalfBlockRenderer = hb
+
+	ke := goatui.NewKittyEncoder()
+	if ke == nil {
+		t.Fatal("expected KittyEncoder != nil")
+	}
+	var _ *goatui.KittyEncoder = ke
+
+	ie := goatui.NewITerm2Encoder()
+	if ie == nil {
+		t.Fatal("expected ITerm2Encoder != nil")
+	}
+	var _ *goatui.ITerm2Encoder = ie
+
+	// Declarative UI types & ScrollView
+	var box *goatui.Container = goatui.VBox()
+	if box == nil {
+		t.Fatal("expected VBox Container != nil")
+	}
+	var _ goatui.View = box
+	var _ *goatui.DividerView
+	var _ *goatui.ButtonView
+	sv := goatui.NewScrollView(box)
+	if sv == nil {
+		t.Fatal("expected ScrollView != nil")
+	}
+	var _ *goatui.ScrollView = sv
+
+	// TextArea, FocusManager, Focusable, WithFPS
+	ta := goatui.NewTextArea()
+	if ta == nil {
+		t.Fatal("expected TextArea != nil")
+	}
+	var _ *goatui.TextArea = ta
+	var focusable goatui.Focusable = ta
+	fm := goatui.NewFocusManager(focusable)
+	if fm == nil || fm.Focused() == nil {
+		t.Fatal("expected FocusManager with active focus")
+	}
+	var _ *goatui.FocusManager = fm
+	if opt := goatui.WithFPS(60); opt == nil {
+		t.Fatal("expected WithFPS option != nil")
+	}
+
+	// Layout constraints & Validation
+	cMin := goatui.FlexMin(10)
+	cBounded := goatui.FlexBounded(5, 20, 2)
+	if cMin.Val != 10 || cBounded.Val2 != 20 {
+		t.Fatalf("unexpected FlexMin/FlexBounded values: %+v %+v", cMin, cBounded)
+	}
+	rule, err := goatui.TryRegex(`^[a-z]+$`, "lowercase only")
+	if err != nil || rule == nil {
+		t.Fatalf("expected valid TryRegex rule, got err=%v", err)
+	}
+	if _, badErr := goatui.TryRegex(`[unclosed`, "bad"); badErr == nil {
+		t.Fatal("expected error for invalid regex")
+	}
+
+	// ScreenHarness
+	sh := goatui.NewScreenHarness(40, 10)
+	if sh == nil {
+		t.Fatal("expected ScreenHarness != nil")
+	}
+	var _ *goatui.ScreenHarness = sh
+	sh.Feed([]byte("hello goatui"))
+	if !sh.Contains("hello goatui") {
+		t.Fatal("expected ScreenHarness to contain fed text")
+	}
+}

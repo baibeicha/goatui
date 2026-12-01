@@ -230,8 +230,9 @@ func (m appModel) View(f *goatui.Frame) {
 	// --- Card 2: Braille Sine Wave ---
 	brailleBox := goatui.NewStyle().
 		Border(goatui.BorderRounded).
-		BorderForeground(goatui.ColorHex("#00FF88"))
-	brailleBox.Draw(f.Buffer, leftRows[1], " Sine Wave Oscillator ")
+		BorderForeground(goatui.ColorHex("#00FF88")).
+		Title(" Sine Wave Oscillator ")
+	brailleBox.Draw(f.Buffer, leftRows[1], "")
 	brailleInner := leftRows[1].Inset(1, 1)
 	if !brailleInner.IsEmpty() {
 		m.braille.Resize(brailleInner.Width, brailleInner.Height)
@@ -259,8 +260,9 @@ func (m appModel) View(f *goatui.Frame) {
 	// --- Card 3: Telemetry Sparkline & Resource Gauge ---
 	telemBox := goatui.NewStyle().
 		Border(goatui.BorderNormal).
-		BorderForeground(goatui.ColorHex("#FF9900"))
-	telemBox.Draw(f.Buffer, leftRows[2], " Telemetry ")
+		BorderForeground(goatui.ColorHex("#FF9900")).
+		Title(" Telemetry ")
+	telemBox.Draw(f.Buffer, leftRows[2], "")
 
 	telemInner := leftRows[2].Inset(1, 1)
 	if telemInner.Height >= 4 {
@@ -280,8 +282,9 @@ func (m appModel) View(f *goatui.Frame) {
 	// --- Right Column: Virtualized Table (100,000 Rows) ---
 	tableBox := goatui.NewStyle().
 		Border(goatui.BorderRounded).
-		BorderForeground(goatui.ColorHex("#7D56F4"))
-	tableBox.Draw(f.Buffer, bodyCols[1], " Process Registry (100,000 Tasks) ")
+		BorderForeground(goatui.ColorHex("#7D56F4")).
+		Title(" Process Registry (100,000 Tasks) ")
+	tableBox.Draw(f.Buffer, bodyCols[1], "")
 	tableInner := bodyCols[1].Inset(1, 1)
 	if !tableInner.IsEmpty() {
 		m.table.Draw(f.Buffer, tableInner)
