@@ -563,3 +563,72 @@ func TestKittySequencesBuilders(t *testing.T) {
 	}
 }
 
+func TestParserBufferCompaction(t *testing.T) {
+	p := NewParser()
+	origCap := cap(p.buf)
+	var count int
+	handler := func(ev Event) {
+		count++
+	}
+
+	for i := 0; i < 2000; i++ {
+		p.Parse([]byte("abc\x1b["), handler)
+		p.Parse([]byte("A"), handler)
+	}
+
+	if count != 8000 {
+		t.Fatalf("Expected 8000 events, got %d", count)
+	}
+	if len(p.buf) != 0 {
+		t.Errorf("Expected empty buffer after complete sequences, got len=%d", len(p.buf))
+	}
+	if cap(p.buf) != origCap {
+		t.Errorf("Expected parser buffer capacity to stay bounded at %d, got %d", origCap, cap(p.buf))
+	}
+}
+
+func TestParseX10Mouse(t *testing.T) {
+	p := NewParser()
+	var events []Event
+	handler := func(ev Event) {
+		events = append(events, ev)
+	}
+
+	// X10 Left click at (0, 0): \x1b[M !! followed by 'a'
+	p.Parse([]byte("\x1b[M !!a"), handler)
+	if len(events) != 2 {
+		t.Fatalf("Expected 2 events (mouse + 'a'), got %d: %+v", len(events), events)
+	}
+	if events[0].Type != EventMouse || events[0].Mouse.Button != MouseLeft || events[0].Mouse.Action != MousePress || events[0].Mouse.X != 0 || events[0].Mouse.Y != 0 {
+		t.Errorf("Unexpected X10 mouse event: %+v", events[0])
+	}
+	if events[1].Type != EventKey || events[1].Key.Rune != 'a' {
+		t.Errorf("Expected trailing 'a' key event, got %+v", events[1])
+	}
+
+	// Split X10 mouse across reads: must not leak raw bytes
+	events = events[:0]
+	p.Parse([]byte("\x1b[M !"), handler)
+	if len(events) != 0 {
+		t.Fatalf("Expected 0 events for incomplete X10 mouse, got %+v", events)
+	}
+	p.Parse([]byte("\x22"), handler) // y = 34 - 33 = 1
+	if len(events) != 1 || events[0].Type != EventMouse || events[0].Mouse.X != 0 || events[0].Mouse.Y != 1 {
+		t.Errorf("Expected completed X10 mouse at (0,1), got %+v", events)
+	}
+
+	// X10 release: \x1b[M#!!
+	events = events[:0]
+	p.Parse([]byte("\x1b[M#!!"), handler)
+	if len(events) != 1 || events[0].Type != EventMouse || events[0].Mouse.Action != MouseRelease {
+		t.Errorf("Expected X10 mouse release, got %+v", events)
+	}
+
+	// Malformed X10 bytes (< 32) must still consume 6 bytes cleanly without leaking runes
+	events = events[:0]
+	p.Parse([]byte("\x1b[M\x01\x02\x03z"), handler)
+	if len(events) != 1 || events[0].Type != EventKey || events[0].Key.Rune != 'z' {
+		t.Errorf("Expected malformed X10 bytes consumed cleanly leaving only 'z', got %+v", events)
+	}
+}
+

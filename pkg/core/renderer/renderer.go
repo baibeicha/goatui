@@ -1,8 +1,8 @@
 package renderer
 
 import (
-	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
@@ -24,17 +24,24 @@ const (
 // Renderer orchestrates double-buffered terminal rendering with dirty-cell diffing,
 // minimal ANSI escape emissions, and synchronized output (Mode 2026).
 type Renderer struct {
-	front         *buffer.Buffer
-	back          *buffer.Buffer
-	sgr           sgrState
-	outBuf        []byte
-	curX          int
-	curY          int
-	syncOutput    bool
-	cursorVisible bool
-	cursorX       int
-	cursorY       int
-	cursorShape   CursorShape
+	front                  *buffer.Buffer
+	back                   *buffer.Buffer
+	sgr                    sgrState
+	outBuf                 []byte
+	curX                   int
+	curY                   int
+	syncOutput             bool
+	cursorVisible          bool
+	cursorX                int
+	cursorY                int
+	cursorShape            CursorShape
+	lastCursorVisible      bool
+	lastCursorX            int
+	lastCursorY            int
+	lastCursorShape        CursorShape
+	cursorStateInitialized bool
+	forceFull              bool
+	lastBackResetGen       uint64
 }
 
 // NewRenderer initializes a double-buffered renderer for the specified dimensions.
@@ -51,6 +58,7 @@ func NewRenderer(width, height int) *Renderer {
 		curX:       -1,
 		curY:       -1,
 		syncOutput: true, // Default to true for tear-free rendering on modern terminals
+		forceFull:  true,
 	}
 
 	// Invalidate front buffer initially so first frame renders all cells completely
@@ -92,6 +100,9 @@ func (r *Renderer) Resize(width, height int) {
 	// Force complete redraw on next render
 	r.curX = -1
 	r.curY = -1
+	r.forceFull = true
+	r.lastCursorX = -1
+	r.lastCursorY = -1
 }
 
 // Back returns the writable back buffer where models and widgets draw.
@@ -137,7 +148,13 @@ func (r *Renderer) Render(out io.Writer) error {
 	r.curX = -1
 	r.curY = -1
 
+	checkAllRows := r.forceFull || r.back.ResetGen() != r.lastBackResetGen
+
 	for y := 0; y < height; y++ {
+		if !checkAllRows && !r.back.IsRowDirty(y) {
+			continue
+		}
+
 		rowOffset := y * width
 		x := 0
 
@@ -152,9 +169,22 @@ func (r *Renderer) Render(out io.Writer) error {
 			fCell := frontCells[idx]
 
 			// If cells are identical, skip
-			if fCell.Equal(bCell) {
-				x++
-				continue
+			if !bCell.IsCluster() && !fCell.IsCluster() {
+				if fCell.Equal(bCell) {
+					x++
+					continue
+				}
+			} else if bCell.IsCluster() && fCell.IsCluster() {
+				if bCell.Width == fCell.Width &&
+					bCell.Modifier == fCell.Modifier &&
+					bCell.FgType == fCell.FgType &&
+					bCell.BgType == fCell.BgType &&
+					bCell.Fg == fCell.Fg &&
+					bCell.Bg == fCell.Bg &&
+					r.back.Cluster(bCell.ClusterID()) == r.front.Cluster(fCell.ClusterID()) {
+					x++
+					continue
+				}
 			}
 
 			// Continuation cell of a wide character: already handled by leading cell
@@ -173,8 +203,18 @@ func (r *Renderer) Render(out io.Writer) error {
 			// Emit necessary style and color changes
 			r.outBuf = emitSGR(r.outBuf, &r.sgr, bCell)
 
-			// Output rune
-			r.outBuf = appendRune(r.outBuf, bCell.Rune)
+			// Output rune or grapheme cluster
+			if bCell.IsCluster() {
+				clusterStr := r.back.Cluster(bCell.ClusterID())
+				if clusterStr != "" {
+					r.outBuf = append(r.outBuf, clusterStr...)
+				} else {
+					r.outBuf = append(r.outBuf, ' ')
+				}
+			} else {
+				r.outBuf = appendRune(r.outBuf, bCell.Rune)
+			}
+
 			w := int(bCell.Width)
 			if w <= 0 {
 				w = 1
@@ -190,17 +230,59 @@ func (r *Renderer) Render(out io.Writer) error {
 		r.sgr.reset()
 	}
 
-	// Hardware cursor positioning and shape (DECSCUSR)
-	if r.cursorVisible && r.cursorX >= 0 && r.cursorY >= 0 {
-		if r.cursorShape > 0 {
-			r.outBuf = append(r.outBuf, fmt.Sprintf("\x1b[%d q", r.cursorShape)...)
+	// Flush raw graphic passthrough commands (Sixel/Kitty/iTerm2) inside Mode 2026 frame
+	graphics := r.back.Graphics()
+	for i := range graphics {
+		g := graphics[i]
+		if len(g.Payload) == 0 || g.X < 0 || g.Y < 0 || g.X >= width || g.Y >= height {
+			continue
 		}
-		r.outBuf = appendCursorMove(r.outBuf, r.curX, r.curY, r.cursorX, r.cursorY)
-		r.curX = r.cursorX
-		r.curY = r.cursorY
-		r.outBuf = append(r.outBuf, "\x1b[?25h"...)
-	} else {
+		r.outBuf = appendCursorMove(r.outBuf, r.curX, r.curY, g.X, g.Y)
+		r.outBuf = append(r.outBuf, g.Payload...)
+		r.curX = -1
+		r.curY = -1
+		changesCount++
+	}
+
+	// Hardware cursor positioning and shape (DECSCUSR)
+	wantVisible := r.cursorVisible && r.cursorX >= 0 && r.cursorY >= 0
+	cursorOutput := false
+
+	if !r.cursorStateInitialized {
+		if wantVisible {
+			if r.cursorShape > 0 {
+				r.outBuf = append(r.outBuf, "\x1b["...)
+				r.outBuf = strconv.AppendInt(r.outBuf, int64(r.cursorShape), 10)
+				r.outBuf = append(r.outBuf, " q"...)
+			}
+			r.outBuf = appendCursorMove(r.outBuf, r.curX, r.curY, r.cursorX, r.cursorY)
+			r.curX = r.cursorX
+			r.curY = r.cursorY
+			r.outBuf = append(r.outBuf, "\x1b[?25h"...)
+		} else {
+			r.outBuf = append(r.outBuf, "\x1b[?25l"...)
+		}
+		cursorOutput = true
+	} else if wantVisible {
+		if r.cursorShape != r.lastCursorShape && (r.cursorShape > 0 || r.lastCursorShape > 0) {
+			r.outBuf = append(r.outBuf, "\x1b["...)
+			r.outBuf = strconv.AppendInt(r.outBuf, int64(r.cursorShape), 10)
+			r.outBuf = append(r.outBuf, " q"...)
+			cursorOutput = true
+		}
+		if !r.lastCursorVisible || r.cursorX != r.lastCursorX || r.cursorY != r.lastCursorY || (changesCount > 0 && (r.curX != r.cursorX || r.curY != r.cursorY)) {
+			r.outBuf = appendCursorMove(r.outBuf, r.curX, r.curY, r.cursorX, r.cursorY)
+			r.curX = r.cursorX
+			r.curY = r.cursorY
+			cursorOutput = true
+		}
+		if !r.lastCursorVisible {
+			r.outBuf = append(r.outBuf, "\x1b[?25h"...)
+			cursorOutput = true
+		}
+	} else if r.lastCursorVisible {
 		r.outBuf = append(r.outBuf, "\x1b[?25l"...)
+		cursorOutput = true
 	}
 
 	// End Synchronized Output (Mode 2026)
@@ -208,15 +290,26 @@ func (r *Renderer) Render(out io.Writer) error {
 		r.outBuf = append(r.outBuf, "\x1b[?2026l"...)
 	}
 
-	// Only flush to writer if we actually emitted output (or sync brackets)
-	if (changesCount > 0 || r.cursorVisible) && len(r.outBuf) > 0 {
+	// Only flush to writer if there were cell/graphic changes or cursor state changes
+	if (changesCount > 0 || cursorOutput) && len(r.outBuf) > 0 {
 		if _, err := out.Write(r.outBuf); err != nil {
 			return err
 		}
 	}
 
+	// Update tracked cursor state after successful flush
+	r.lastCursorVisible = wantVisible
+	r.lastCursorX = r.cursorX
+	r.lastCursorY = r.cursorY
+	r.lastCursorShape = r.cursorShape
+	r.cursorStateInitialized = true
+
 	// Synchronize front buffer with back buffer
 	copy(frontCells, backCells)
+	r.front.CopyClustersFrom(r.back)
+	r.back.ClearDirty()
+	r.forceFull = false
+	r.lastBackResetGen = r.back.ResetGen()
 
 	return nil
 }

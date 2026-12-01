@@ -1,12 +1,13 @@
 package input
 
 import (
-	"strconv"
-	"strings"
+	"bytes"
 	"unicode/utf8"
 
 	"github.com/baibeicha/goatui/pkg/core/cell"
 )
+
+var pasteEndSeq = []byte("\x1b[201~")
 
 // Parser parses raw terminal input bytes into structured events.
 type Parser struct {
@@ -35,67 +36,83 @@ func (p *Parser) KittyFlags() int {
 	return p.kittyFlags
 }
 
+func (p *Parser) compact(off int) {
+	rem := len(p.buf) - off
+	if rem <= 0 {
+		p.buf = p.buf[:0]
+		return
+	}
+	if off > 0 {
+		copy(p.buf, p.buf[off:])
+		p.buf = p.buf[:rem]
+	}
+}
+
 // Parse processes incoming bytes and invokes handler for each successfully decoded event.
 // Unparsed / incomplete trailing escape sequences are retained in the buffer for the next call.
 func (p *Parser) Parse(data []byte, handler func(Event)) {
 	p.buf = append(p.buf, data...)
+	off := 0
 
-	for len(p.buf) > 0 {
+	for off < len(p.buf) {
+		cur := p.buf[off:]
+
 		// If currently inside a bracketed paste block
 		if p.inPaste {
-			if endIdx := findPasteEnd(p.buf); endIdx >= 0 {
-				p.pasteData = append(p.pasteData, p.buf[:endIdx]...)
+			if endIdx := findPasteEnd(cur); endIdx >= 0 {
+				p.pasteData = append(p.pasteData, cur[:endIdx]...)
 				handler(Event{
 					Type:      EventPaste,
 					PasteText: string(p.pasteData),
 				})
 				p.pasteData = p.pasteData[:0]
 				p.inPaste = false
-				p.buf = p.buf[endIdx+len("\x1b[201~"):]
+				off += endIdx + len(pasteEndSeq)
 				continue
 			} else {
-				p.pasteData = append(p.pasteData, p.buf...)
+				p.pasteData = append(p.pasteData, cur...)
 				p.buf = p.buf[:0]
 				return
 			}
 		}
 
 		// Escape sequence started
-		if p.buf[0] == 0x1B {
-			if len(p.buf) == 1 {
+		if cur[0] == 0x1B {
+			if len(cur) == 1 {
 				// Standalone Esc key
 				handler(Event{
 					Type: EventKey,
 					Key:  Key{Type: KeyEsc, Action: KeyPress},
 				})
-				p.buf = p.buf[1:]
+				off++
 				continue
 			}
 
 			// Check bracketed paste start: \x1b[200~
-			if hasPrefix(p.buf, "\x1b[200~") {
+			if hasPrefix(cur, "\x1b[200~") {
 				p.inPaste = true
-				p.buf = p.buf[len("\x1b[200~"):]
+				off += len("\x1b[200~")
 				continue
 			}
 
 			// Focus reporting
-			if hasPrefix(p.buf, "\x1b[I") {
+			if hasPrefix(cur, "\x1b[I") {
 				handler(Event{Type: EventFocus})
-				p.buf = p.buf[3:]
+				off += 3
 				continue
 			}
-			if hasPrefix(p.buf, "\x1b[O") {
+			if hasPrefix(cur, "\x1b[O") {
 				handler(Event{Type: EventBlur})
-				p.buf = p.buf[3:]
+				off += 3
 				continue
 			}
 
 			// Try parsing CSI sequence (\x1b[...)
-			if p.buf[1] == '[' {
-				consumed, ev, ok, incomplete := p.parseCSI(p.buf)
+			if cur[1] == '[' {
+				consumed, ev, ok, incomplete := p.parseCSI(cur)
 				if incomplete {
 					// Wait for more bytes
+					p.compact(off)
 					return
 				}
 				if ok {
@@ -106,51 +123,53 @@ func (p *Parser) Parse(data []byte, handler func(Event)) {
 					handler(ev)
 				}
 				if consumed > 0 {
-					p.buf = p.buf[consumed:]
+					off += consumed
 					continue
 				}
 			}
 
 			// Handle OSC sequences (\x1b]...) e.g. terminal color queries or window titles
-			if p.buf[1] == ']' {
+			if cur[1] == ']' {
 				endIdx := -1
-				for i := 2; i < len(p.buf); i++ {
-					if p.buf[i] == '\a' {
+				for i := 2; i < len(cur); i++ {
+					if cur[i] == '\a' {
 						endIdx = i + 1
 						break
 					}
-					if p.buf[i] == 0x1B && i+1 < len(p.buf) && p.buf[i+1] == '\\' {
+					if cur[i] == 0x1B && i+1 < len(cur) && cur[i+1] == '\\' {
 						endIdx = i + 2
 						break
 					}
 				}
 				if endIdx == -1 {
-					if len(p.buf) > 256 {
-						p.buf = p.buf[2:]
+					if len(cur) > 256 {
+						off += 2
 						continue
 					}
+					p.compact(off)
 					return
 				}
-				p.buf = p.buf[endIdx:]
+				off += endIdx
 				continue
 			}
 
 			// SS3 sequences (\x1bO...) e.g. F1-F4 and DECCKM Application Cursor keys
-			if p.buf[1] == 'O' {
-				if len(p.buf) < 3 {
+			if cur[1] == 'O' {
+				if len(cur) < 3 {
 					// Incomplete SS3 sequence, wait for more bytes
+					p.compact(off)
 					return
 				}
-				ev, ok := parseSS3(p.buf[2])
+				ev, ok := parseSS3(cur[2])
 				if ok {
 					handler(ev)
-					p.buf = p.buf[3:]
+					off += 3
 					continue
 				}
 			}
 
 			// Alt + Key combination (\x1b<char>)
-			r, size := utf8.DecodeRune(p.buf[1:])
+			r, size := utf8.DecodeRune(cur[1:])
 			if r != utf8.RuneError {
 				handler(Event{
 					Type: EventKey,
@@ -161,36 +180,36 @@ func (p *Parser) Parse(data []byte, handler func(Event)) {
 						Action: KeyPress,
 					},
 				})
-				p.buf = p.buf[1+size:]
+				off += 1 + size
 				continue
 			}
 		}
 
 		// Control characters (Ctrl+A..Z, Tab, Enter, Backspace)
-		b := p.buf[0]
+		b := cur[0]
 		switch b {
 		case 0x00: // Ctrl+Space or Ctrl+@
 			handler(Event{
 				Type: EventKey,
 				Key:  Key{Type: KeySpace, Mod: ModCtrl, Action: KeyPress},
 			})
-			p.buf = p.buf[1:]
+			off++
 			continue
 		case 0x09: // Tab
 			handler(Event{Type: EventKey, Key: Key{Type: KeyTab, Action: KeyPress, Text: "\t"}})
-			p.buf = p.buf[1:]
+			off++
 			continue
 		case 0x0A, 0x0D: // Enter (LF or CR)
 			handler(Event{Type: EventKey, Key: Key{Type: KeyEnter, Action: KeyPress, Text: "\r"}})
-			if b == 0x0D && len(p.buf) > 1 && p.buf[1] == 0x0A {
-				p.buf = p.buf[2:]
+			if b == 0x0D && len(cur) > 1 && cur[1] == 0x0A {
+				off += 2
 			} else {
-				p.buf = p.buf[1:]
+				off++
 			}
 			continue
 		case 0x08, 0x7F: // Backspace
 			handler(Event{Type: EventKey, Key: Key{Type: KeyBackspace, Action: KeyPress}})
-			p.buf = p.buf[1:]
+			off++
 			continue
 		}
 
@@ -205,12 +224,12 @@ func (p *Parser) Parse(data []byte, handler func(Event)) {
 					Action: KeyPress,
 				},
 			})
-			p.buf = p.buf[1:]
+			off++
 			continue
 		}
 
 		// Standard UTF-8 Rune
-		r, size := utf8.DecodeRune(p.buf)
+		r, size := utf8.DecodeRune(cur)
 		if r != utf8.RuneError {
 			kt := KeyRune
 			if r == ' ' {
@@ -225,18 +244,28 @@ func (p *Parser) Parse(data []byte, handler func(Event)) {
 					Text:   string(r),
 				},
 			})
-			p.buf = p.buf[size:]
+			off += size
 			continue
 		}
 
 		// Invalid byte: skip
-		p.buf = p.buf[1:]
+		off++
 	}
+
+	p.compact(off)
 }
 
 func (p *Parser) parseCSI(b []byte) (consumed int, ev Event, ok bool, incomplete bool) {
 	if len(b) < 3 {
 		return 0, Event{}, false, true
+	}
+
+	// Legacy X10 mouse: \x1b[M<cb><cx><cy> (always 6 bytes)
+	if b[2] == 'M' {
+		if len(b) < 6 {
+			return 0, Event{}, false, true
+		}
+		return parseX10Mouse(b)
 	}
 
 	// Find terminating character (ASCII range 0x40 - 0x7E)
@@ -257,7 +286,7 @@ func (p *Parser) parseCSI(b []byte) (consumed int, ev Event, ok bool, incomplete
 	}
 
 	term := b[endIdx]
-	seq := string(b[2:endIdx])
+	seq := b[2:endIdx]
 	consumed = endIdx + 1
 
 	// SGR 1006 Mouse: \x1b[<btn;x;yM or \x1b[<btn;x;ym
@@ -284,37 +313,41 @@ func (p *Parser) parseCSI(b []byte) (consumed int, ev Event, ok bool, incomplete
 	var action KeyAction = KeyPress
 
 	keySeq := seq
-	modPart := ""
-	if semiIdx := strings.IndexByte(seq, ';'); semiIdx != -1 {
+	var modPart []byte
+	if semiIdx := bytes.IndexByte(seq, ';'); semiIdx != -1 {
 		keySeq = seq[:semiIdx]
 		modPart = seq[semiIdx+1:]
 	}
 
-	if modPart == "" {
-		if colonIdx := strings.IndexByte(keySeq, ':'); colonIdx != -1 {
-			evTypeStr := keySeq[colonIdx+1:]
+	if len(modPart) == 0 {
+		if colonIdx := bytes.IndexByte(keySeq, ':'); colonIdx != -1 {
+			evTypeBytes := keySeq[colonIdx+1:]
 			keySeq = keySeq[:colonIdx]
-			if evTypeStr == "3" {
-				action = KeyRelease
-			} else if evTypeStr == "2" {
-				action = KeyRepeat
+			if len(evTypeBytes) == 1 {
+				if evTypeBytes[0] == '3' {
+					action = KeyRelease
+				} else if evTypeBytes[0] == '2' {
+					action = KeyRepeat
+				}
 			}
 		}
 	} else {
-		modStr := modPart
-		if colonIdx := strings.IndexByte(modPart, ':'); colonIdx != -1 {
-			modStr = modPart[:colonIdx]
-			evTypeStr := modPart[colonIdx+1:]
-			if evTypeStr == "3" {
-				action = KeyRelease
-			} else if evTypeStr == "2" {
-				action = KeyRepeat
+		modBytes := modPart
+		if colonIdx := bytes.IndexByte(modPart, ':'); colonIdx != -1 {
+			modBytes = modPart[:colonIdx]
+			evTypeBytes := modPart[colonIdx+1:]
+			if len(evTypeBytes) == 1 {
+				if evTypeBytes[0] == '3' {
+					action = KeyRelease
+				} else if evTypeBytes[0] == '2' {
+					action = KeyRepeat
+				}
 			}
 		}
 		mVal := 0
-		for i := 0; i < len(modStr); i++ {
-			if modStr[i] >= '0' && modStr[i] <= '9' {
-				mVal = mVal*10 + int(modStr[i]-'0')
+		for i := 0; i < len(modBytes); i++ {
+			if modBytes[i] >= '0' && modBytes[i] <= '9' {
+				mVal = mVal*10 + int(modBytes[i]-'0')
 			}
 		}
 		if mVal > 1 {
@@ -376,65 +409,151 @@ func (p *Parser) parseCSI(b []byte) (consumed int, ev Event, ok bool, incomplete
 
 	// Numeric ~ sequences (e.g. \x1b[3~ = Delete, \x1b[5~ = PgUp)
 	if term == '~' {
-		switch keySeq {
-		case "1", "7":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyHome, Mod: mod, Action: action}}, true, false
-		case "2":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyInsert, Mod: mod, Action: action}}, true, false
-		case "3":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyDelete, Mod: mod, Action: action}}, true, false
-		case "4", "8":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyEnd, Mod: mod, Action: action}}, true, false
-		case "5":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyPgUp, Mod: mod, Action: action}}, true, false
-		case "6":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyPgDown, Mod: mod, Action: action}}, true, false
-		case "11":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF1, Mod: mod, Action: action}}, true, false
-		case "12":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF2, Mod: mod, Action: action}}, true, false
-		case "13":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF3, Mod: mod, Action: action}}, true, false
-		case "14":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF4, Mod: mod, Action: action}}, true, false
-		case "15":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF5, Mod: mod, Action: action}}, true, false
-		case "17":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF6, Mod: mod, Action: action}}, true, false
-		case "18":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF7, Mod: mod, Action: action}}, true, false
-		case "19":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF8, Mod: mod, Action: action}}, true, false
-		case "20":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF9, Mod: mod, Action: action}}, true, false
-		case "21":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF10, Mod: mod, Action: action}}, true, false
-		case "23":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF11, Mod: mod, Action: action}}, true, false
-		case "24":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF12, Mod: mod, Action: action}}, true, false
-		case "25":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF13, Mod: mod, Action: action}}, true, false
-		case "26":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF14, Mod: mod, Action: action}}, true, false
-		case "28":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF15, Mod: mod, Action: action}}, true, false
-		case "29":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyMenu, Mod: mod, Action: action}}, true, false
-		case "31":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF17, Mod: mod, Action: action}}, true, false
-		case "32":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF18, Mod: mod, Action: action}}, true, false
-		case "33":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF19, Mod: mod, Action: action}}, true, false
-		case "34":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyF20, Mod: mod, Action: action}}, true, false
-		case "57427":
-			return consumed, Event{Type: EventKey, Key: Key{Type: KeyKpBegin, Mod: mod, Action: action}}, true, false
+		if keyCode, okCode := parseUintBytes(keySeq); okCode {
+			switch keyCode {
+			case 1, 7:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyHome, Mod: mod, Action: action}}, true, false
+			case 2:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyInsert, Mod: mod, Action: action}}, true, false
+			case 3:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyDelete, Mod: mod, Action: action}}, true, false
+			case 4, 8:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyEnd, Mod: mod, Action: action}}, true, false
+			case 5:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyPgUp, Mod: mod, Action: action}}, true, false
+			case 6:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyPgDown, Mod: mod, Action: action}}, true, false
+			case 11:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF1, Mod: mod, Action: action}}, true, false
+			case 12:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF2, Mod: mod, Action: action}}, true, false
+			case 13:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF3, Mod: mod, Action: action}}, true, false
+			case 14:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF4, Mod: mod, Action: action}}, true, false
+			case 15:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF5, Mod: mod, Action: action}}, true, false
+			case 17:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF6, Mod: mod, Action: action}}, true, false
+			case 18:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF7, Mod: mod, Action: action}}, true, false
+			case 19:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF8, Mod: mod, Action: action}}, true, false
+			case 20:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF9, Mod: mod, Action: action}}, true, false
+			case 21:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF10, Mod: mod, Action: action}}, true, false
+			case 23:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF11, Mod: mod, Action: action}}, true, false
+			case 24:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF12, Mod: mod, Action: action}}, true, false
+			case 25:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF13, Mod: mod, Action: action}}, true, false
+			case 26:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF14, Mod: mod, Action: action}}, true, false
+			case 28:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF15, Mod: mod, Action: action}}, true, false
+			case 29:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyMenu, Mod: mod, Action: action}}, true, false
+			case 31:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF17, Mod: mod, Action: action}}, true, false
+			case 32:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF18, Mod: mod, Action: action}}, true, false
+			case 33:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF19, Mod: mod, Action: action}}, true, false
+			case 34:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyF20, Mod: mod, Action: action}}, true, false
+			case 57427:
+				return consumed, Event{Type: EventKey, Key: Key{Type: KeyKpBegin, Mod: mod, Action: action}}, true, false
+			}
 		}
 	}
 
 	return consumed, Event{}, false, false
+}
+
+func parseX10Mouse(b []byte) (consumed int, ev Event, ok bool, incomplete bool) {
+	cb := b[3]
+	cx := b[4]
+	cy := b[5]
+	if cb < 32 || cx < 33 || cy < 33 {
+		return 6, Event{}, false, false
+	}
+
+	btn := int(cb) - 32
+	x := int(cx) - 33
+	y := int(cy) - 33
+
+	var mouseMod cell.Modifier
+	if (btn & 4) != 0 {
+		mouseMod.Add(ModShift)
+	}
+	if (btn & 8) != 0 {
+		mouseMod.Add(ModAlt)
+	}
+	if (btn & 16) != 0 {
+		mouseMod.Add(ModCtrl)
+	}
+
+	mouse := Mouse{
+		X:   x,
+		Y:   y,
+		Mod: mouseMod,
+	}
+
+	btnBase := btn & 0x03
+	isMotion := (btn & 32) != 0
+	isWheel := (btn & 64) != 0
+
+	if isWheel {
+		mouse.Action = MousePress
+		switch btnBase {
+		case 0:
+			mouse.Button = MouseWheelUp
+		case 1:
+			mouse.Button = MouseWheelDown
+		case 2:
+			mouse.Button = MouseWheelLeft
+		case 3:
+			mouse.Button = MouseWheelRight
+		}
+		return 6, Event{Type: EventMouse, Mouse: mouse}, true, false
+	}
+
+	if isMotion {
+		if btnBase == 3 {
+			mouse.Action = MouseMotion
+			mouse.Button = MouseNone
+		} else {
+			mouse.Action = MouseDrag
+			switch btnBase {
+			case 0:
+				mouse.Button = MouseLeft
+			case 1:
+				mouse.Button = MouseMiddle
+			case 2:
+				mouse.Button = MouseRight
+			}
+		}
+		return 6, Event{Type: EventMouse, Mouse: mouse}, true, false
+	}
+
+	if btnBase == 3 {
+		mouse.Action = MouseRelease
+		mouse.Button = MouseNone
+	} else {
+		mouse.Action = MousePress
+		switch btnBase {
+		case 0:
+			mouse.Button = MouseLeft
+		case 1:
+			mouse.Button = MouseMiddle
+		case 2:
+			mouse.Button = MouseRight
+		}
+	}
+
+	return 6, Event{Type: EventMouse, Mouse: mouse}, true, false
 }
 
 func parseSS3(b byte) (Event, bool) {
@@ -486,9 +605,8 @@ func parseSGRMouse(b []byte) (consumed int, ev Event, ok bool, incomplete bool) 
 	}
 
 	consumed = endIdx + 1
-	body := string(b[3:endIdx])
 
-	btn, x, y, parsed := parseThreeInts(body)
+	btn, x, y, parsed := parseThreeInts(b[3:endIdx])
 	if !parsed {
 		return consumed, Event{}, false, false
 	}
@@ -556,7 +674,7 @@ func parseSGRMouse(b []byte) (consumed int, ev Event, ok bool, incomplete bool) 
 }
 
 // parseKittyKeyboard decodes CSI <field1> [ ; <field2> [ ; <field3> ] ] u
-func parseKittyKeyboard(seq string, consumed int) (int, Event, bool, bool) {
+func parseKittyKeyboard(seq []byte, consumed int) (int, Event, bool, bool) {
 	if len(seq) == 0 {
 		return consumed, Event{}, false, false
 	}
@@ -580,40 +698,49 @@ func parseKittyKeyboard(seq string, consumed int) (int, Event, bool, bool) {
 		return consumed, Event{}, false, false
 	}
 
-	fields := strings.Split(seq, ";")
+	field1, restFields, hasField2 := nextSegment(seq, ';')
+	var field2, field3 []byte
+	if hasField2 {
+		var hasField3 bool
+		field2, field3, hasField3 = nextSegment(restFields, ';')
+		_ = hasField3
+	}
 
 	// Field 1: code [: shifted_key [: base_layout_key]]
-	sub1 := strings.Split(fields[0], ":")
-	code, err := strconv.Atoi(sub1[0])
-	if err != nil {
+	codeBytes, rest1, hasSub1 := nextSegment(field1, ':')
+	code, ok := parseUintBytes(codeBytes)
+	if !ok {
 		return consumed, Event{}, false, false
 	}
 
 	var shiftedKey rune
 	var baseKey rune
-	if len(sub1) > 1 && sub1[1] != "" {
-		if sk, err := strconv.Atoi(sub1[1]); err == nil {
-			shiftedKey = rune(sk)
+	if hasSub1 {
+		shiftedBytes, baseBytes, hasBase := nextSegment(rest1, ':')
+		if len(shiftedBytes) > 0 {
+			if sk, ok := parseUintBytes(shiftedBytes); ok {
+				shiftedKey = rune(sk)
+			}
 		}
-	}
-	if len(sub1) > 2 && sub1[2] != "" {
-		if bk, err := strconv.Atoi(sub1[2]); err == nil {
-			baseKey = rune(bk)
+		if hasBase && len(baseBytes) > 0 {
+			if bk, ok := parseUintBytes(baseBytes); ok {
+				baseKey = rune(bk)
+			}
 		}
 	}
 
 	// Field 2: modifiers [: event-type]
 	modVal := 1
 	action := KeyPress
-	if len(fields) > 1 && fields[1] != "" {
-		sub2 := strings.Split(fields[1], ":")
-		if sub2[0] != "" {
-			if mv, err := strconv.Atoi(sub2[0]); err == nil {
+	if len(field2) > 0 {
+		modBytes, actBytes, hasAct := nextSegment(field2, ':')
+		if len(modBytes) > 0 {
+			if mv, ok := parseUintBytes(modBytes); ok {
 				modVal = mv
 			}
 		}
-		if len(sub2) > 1 && sub2[1] != "" {
-			if act, err := strconv.Atoi(sub2[1]); err == nil {
+		if hasAct && len(actBytes) > 0 {
+			if act, ok := parseUintBytes(actBytes); ok {
 				switch act {
 				case 1:
 					action = KeyPress
@@ -628,16 +755,22 @@ func parseKittyKeyboard(seq string, consumed int) (int, Event, bool, bool) {
 
 	// Field 3: text-as-codepoints
 	var text string
-	if len(fields) > 2 && fields[2] != "" {
-		codepointStrs := strings.Split(fields[2], ":")
-		var runes []rune
-		for _, cpStr := range codepointStrs {
-			if cp, err := strconv.Atoi(cpStr); err == nil {
-				runes = append(runes, rune(cp))
+	if len(field3) > 0 {
+		var stackBuf [64]byte
+		out := stackBuf[:0]
+		rem := field3
+		for {
+			cpBytes, nextRem, more := nextSegment(rem, ':')
+			if cp, ok := parseUintBytes(cpBytes); ok {
+				out = utf8.AppendRune(out, rune(cp))
 			}
+			if !more {
+				break
+			}
+			rem = nextRem
 		}
-		if len(runes) > 0 {
-			text = string(runes)
+		if len(out) > 0 {
+			text = string(out)
 		}
 	}
 
@@ -911,58 +1044,79 @@ func parseKittyKeyboard(seq string, consumed int) (int, Event, bool, bool) {
 	}, true, false
 }
 
-func parseThreeInts(s string) (int, int, int, bool) {
-	var a, b, c int
+func nextSegment(b []byte, sep byte) (head, rest []byte, found bool) {
+	if idx := bytes.IndexByte(b, sep); idx >= 0 {
+		return b[:idx], b[idx+1:], true
+	}
+	return b, nil, false
+}
+
+func parseUintBytes(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	val := 0
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		val = val*10 + int(c-'0')
+	}
+	return val, true
+}
+
+func parseThreeInts(b []byte) (int, int, int, bool) {
+	var a, x, y int
 	idx := 0
 
-	for idx < len(s) && s[idx] != ';' {
-		if s[idx] < '0' || s[idx] > '9' {
+	for idx < len(b) && b[idx] != ';' {
+		if b[idx] < '0' || b[idx] > '9' {
 			return 0, 0, 0, false
 		}
-		a = a*10 + int(s[idx]-'0')
+		a = a*10 + int(b[idx]-'0')
 		idx++
 	}
-	if idx >= len(s) || s[idx] != ';' {
+	if idx >= len(b) || b[idx] != ';' {
 		return 0, 0, 0, false
 	}
 	idx++
 
-	for idx < len(s) && s[idx] != ';' {
-		if s[idx] < '0' || s[idx] > '9' {
+	for idx < len(b) && b[idx] != ';' {
+		if b[idx] < '0' || b[idx] > '9' {
 			return 0, 0, 0, false
 		}
-		b = b*10 + int(s[idx]-'0')
+		x = x*10 + int(b[idx]-'0')
 		idx++
 	}
-	if idx >= len(s) || s[idx] != ';' {
+	if idx >= len(b) || b[idx] != ';' {
 		return 0, 0, 0, false
 	}
 	idx++
 
-	for idx < len(s) {
-		if s[idx] < '0' || s[idx] > '9' {
+	for idx < len(b) {
+		if b[idx] < '0' || b[idx] > '9' {
 			return 0, 0, 0, false
 		}
-		c = c*10 + int(s[idx]-'0')
+		y = y*10 + int(b[idx]-'0')
 		idx++
 	}
 
-	return a, b, c, true
+	return a, x, y, true
 }
 
 func findPasteEnd(b []byte) int {
-	needle := "\x1b[201~"
-	for i := 0; i+len(needle) <= len(b); i++ {
-		if string(b[i:i+len(needle)]) == needle {
-			return i
-		}
-	}
-	return -1
+	return bytes.Index(b, pasteEndSeq)
 }
 
 func hasPrefix(b []byte, s string) bool {
 	if len(b) < len(s) {
 		return false
 	}
-	return string(b[:len(s)]) == s
+	for i := 0; i < len(s); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
 }

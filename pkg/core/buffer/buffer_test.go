@@ -271,3 +271,158 @@ func BenchmarkBufferFill(b *testing.B) {
 		buf.Fill(rect, fillCell)
 	}
 }
+
+func TestStringWidthAndGraphemeClusters(t *testing.T) {
+	tests := []struct {
+		s    string
+		want int
+	}{
+		{"hello", 5},
+		{"你好", 4},
+		{"e\u0301", 1},          // combining acute accent
+		{"👋🏽", 2},             // emoji + skin-tone modifier
+		{"👨‍👩‍👧‍👦", 2}, // ZWJ family sequence
+		{"🇺🇸", 2},             // regional indicator flag
+		{"1️⃣", 2},             // keycap sequence
+	}
+	for _, tt := range tests {
+		if got := StringWidth(tt.s); got != tt.want {
+			t.Errorf("StringWidth(%q) = %d; want %d", tt.s, got, tt.want)
+		}
+	}
+
+	buf := NewBuffer(20, 2)
+	nextX := buf.SetString(0, 0, "👨‍👩‍👧‍👦👋🏽e\u0301x", cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if nextX != 6 {
+		t.Fatalf("expected nextX = 6, got %d", nextX)
+	}
+
+	c0 := buf.Cell(0, 0)
+	if !c0.IsCluster() || c0.Width != 2 || buf.Cluster(c0.ClusterID()) != "👨‍👩‍👧‍👦" {
+		t.Errorf("unexpected cluster cell at (0,0): %+v cluster=%q", c0, buf.Cluster(c0.ClusterID()))
+	}
+	if buf.Cell(1, 0).Width != 0 {
+		t.Errorf("expected continuation cell at (1,0), got %+v", buf.Cell(1, 0))
+	}
+
+	c2 := buf.Cell(2, 0)
+	if !c2.IsCluster() || c2.Width != 2 || buf.Cluster(c2.ClusterID()) != "👋🏽" {
+		t.Errorf("unexpected cluster cell at (2,0): %+v cluster=%q", c2, buf.Cluster(c2.ClusterID()))
+	}
+
+	c4 := buf.Cell(4, 0)
+	if !c4.IsCluster() || c4.Width != 1 || buf.Cluster(c4.ClusterID()) != "e\u0301" {
+		t.Errorf("unexpected cluster cell at (4,0): %+v cluster=%q", c4, buf.Cluster(c4.ClusterID()))
+	}
+
+	c5 := buf.Cell(5, 0)
+	if c5.IsCluster() || c5.Rune != 'x' || c5.Width != 1 {
+		t.Errorf("expected normal rune 'x' at (5,0), got %+v", c5)
+	}
+
+	// SetCluster delegates single-rune strings to SetRune without growing cluster table
+	beforeClusters := len(buf.Clusters())
+	buf.SetCluster(0, 1, "A", cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if buf.Cell(0, 1).IsCluster() || buf.Cell(0, 1).Rune != 'A' || len(buf.Clusters()) != beforeClusters {
+		t.Errorf("expected SetCluster single-rune fast path without cluster allocation")
+	}
+
+	buf.SetCluster(1, 1, "👩‍💻", cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if !buf.Cell(1, 1).IsCluster() || buf.Cluster(buf.Cell(1, 1).ClusterID()) != "👩‍💻" {
+		t.Errorf("expected SetCluster to store multi-rune ZWJ sequence")
+	}
+
+	buf.Reset()
+	if len(buf.Clusters()) != 0 {
+		t.Errorf("expected Reset to clear cluster table, got %d", len(buf.Clusters()))
+	}
+}
+
+func TestWideCharOrphanCleanup(t *testing.T) {
+	// 1. Overwrite left half with narrow rune -> right half becomes ' ' (Width=1)
+	buf := NewBuffer(10, 2)
+	buf.SetRune(2, 0, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.SetRune(2, 0, 'A', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if buf.Cell(3, 0).Rune != ' ' || buf.Cell(3, 0).Width != 1 {
+		t.Errorf("expected right half (3,0) cleared to space Width=1, got %+v", buf.Cell(3, 0))
+	}
+
+	// 2. Overwrite right half with narrow rune -> left half becomes ' ' (Width=1)
+	buf.SetRune(2, 0, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.SetRune(3, 0, 'B', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if buf.Cell(2, 0).Rune != ' ' || buf.Cell(2, 0).Width != 1 {
+		t.Errorf("expected left half (2,0) cleared to space Width=1, got %+v", buf.Cell(2, 0))
+	}
+
+	// 3. Overwrite with overlapping wide rune starting at (1,0) over (2,0)..(3,0) -> (3,0) cleared
+	buf.SetRune(2, 0, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.SetRune(1, 0, '好', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if buf.Cell(3, 0).Rune != ' ' || buf.Cell(3, 0).Width != 1 {
+		t.Errorf("expected orphaned right half (3,0) cleared to space Width=1, got %+v", buf.Cell(3, 0))
+	}
+
+	// 4. Fill overwriting right half of wide char at (4,0)..(5,0) -> (4,0) cleared
+	buf.SetRune(4, 0, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.Fill(NewRect(5, 0, 2, 1), cell.NewCell('X', 1))
+	if buf.Cell(4, 0).Rune != ' ' || buf.Cell(4, 0).Width != 1 {
+		t.Errorf("expected left half (4,0) cleared on Fill, got %+v", buf.Cell(4, 0))
+	}
+
+	// 5. Fill overwriting left half of wide char at (6,0)..(7,0) -> (7,0) cleared
+	buf.SetRune(6, 0, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.Fill(NewRect(5, 0, 2, 1), cell.NewCell('Y', 1))
+	if buf.Cell(7, 0).Rune != ' ' || buf.Cell(7, 0).Width != 1 {
+		t.Errorf("expected right half (7,0) cleared on Fill, got %+v", buf.Cell(7, 0))
+	}
+
+	// 6. Clipping at boundary cleans up paired half outside clip
+	buf.SetRune(4, 1, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.SetClip(NewRect(5, 1, 5, 1))
+	buf.SetString(5, 1, "Z", cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.ResetClip()
+	if buf.Cell(4, 1).Rune != ' ' || buf.Cell(4, 1).Width != 1 {
+		t.Errorf("expected clipped wide char left half (4,1) cleared to space Width=1, got %+v", buf.Cell(4, 1))
+	}
+
+	// 7. Wide char at right edge of clip cannot split across clip boundary
+	buf.SetClip(NewRect(0, 1, 3, 1))
+	buf.SetRune(2, 1, '你', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	buf.ResetClip()
+	if buf.Cell(2, 1).Rune != ' ' || buf.Cell(2, 1).Width != 1 {
+		t.Errorf("expected clipped wide char at right edge to become space Width=1, got %+v", buf.Cell(2, 1))
+	}
+}
+
+func TestBufferDirtyRowsAndGraphics(t *testing.T) {
+	buf := NewBuffer(10, 4)
+	for y := 0; y < 4; y++ {
+		if buf.IsRowDirty(y) {
+			t.Fatalf("expected fresh row %d to be clean", y)
+		}
+	}
+
+	buf.SetRune(1, 2, 'A', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+	if !buf.IsRowDirty(2) || buf.IsRowDirty(0) || buf.IsRowDirty(1) || buf.IsRowDirty(3) {
+		t.Errorf("expected only row 2 dirty")
+	}
+
+	buf.ClearDirty()
+	if buf.IsRowDirty(2) {
+		t.Errorf("expected ClearDirty to clear dirty rows")
+	}
+
+	buf.AddGraphic(GraphicCommand{X: 1, Y: 1, Width: 4, Height: 2, Payload: []byte("\x1bPq#0;2;0;0;0\x1b\\")})
+	if len(buf.Graphics()) != 1 {
+		t.Fatalf("expected 1 graphic command, got %d", len(buf.Graphics()))
+	}
+
+	buf.Resize(12, 5)
+	if len(buf.Graphics()) != 0 {
+		t.Errorf("expected Resize to clear graphics")
+	}
+	for y := 0; y < 5; y++ {
+		if buf.IsRowDirty(y) {
+			t.Errorf("expected Resize to clear dirty row %d", y)
+		}
+	}
+}

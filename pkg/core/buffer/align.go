@@ -48,17 +48,23 @@ func (b *Buffer) SetStringAligned(area Rect, s string, align Alignment, fg, bg c
 	}
 	currX := area.X
 	fittedW := 0
-	for _, r := range s {
-		rw := RuneWidth(r)
+	for i := 0; i < len(s); {
+		next, rw, isMulti := nextGrapheme(s, i)
 		if rw == 0 {
+			i = next
 			continue
 		}
 		if fittedW+rw > maxFit {
 			break
 		}
-		b.SetRune(currX, area.Y, r, fg, bg, mod)
+		if isMulti {
+			b.SetCluster(currX, area.Y, s[i:next], fg, bg, mod)
+		} else {
+			b.SetString(currX, area.Y, s[i:next], fg, bg, mod)
+		}
 		currX += rw
 		fittedW += rw
+		i = next
 	}
 	if maxFit >= 0 && currX < area.Right() {
 		b.SetRune(currX, area.Y, '…', fg, bg, mod)
