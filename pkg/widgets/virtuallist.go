@@ -18,6 +18,7 @@ type VirtualList struct {
 	selected      int
 	offset        int
 	itemHeight    int
+	focused       bool
 	renderer      ItemRenderer
 	selectedStyle style.Style
 	normalStyle   style.Style
@@ -122,8 +123,26 @@ func (vl *VirtualList) SelectPrev() {
 	vl.ScrollUp(1)
 }
 
+// Focus gives keyboard focus to the virtual list (implements tea.Focusable).
+func (vl *VirtualList) Focus() {
+	vl.focused = true
+}
+
+// Blur removes keyboard focus from the virtual list (implements tea.Focusable).
+func (vl *VirtualList) Blur() {
+	vl.focused = false
+}
+
+// Focused returns whether the virtual list is focused (implements tea.Focusable).
+func (vl *VirtualList) Focused() bool {
+	return vl.focused
+}
+
 // HandleKey processes keyboard navigation for the list (Up/Down, PgUp/PgDn, Home/End, j/k/g/G).
 func (vl *VirtualList) HandleKey(k input.Key, pageSize int) bool {
+	if k.IsRelease() {
+		return false
+	}
 	if pageSize <= 0 {
 		pageSize = 10
 	}
@@ -148,7 +167,7 @@ func (vl *VirtualList) HandleKey(k input.Key, pageSize int) bool {
 		vl.ScrollToBottom()
 		return true
 	case input.KeyRune:
-		if !k.HasCtrl() && !k.HasAlt() {
+		if !k.HasCtrl() && !k.HasAlt() && !k.HasSuper() {
 			switch k.Rune {
 			case 'k':
 				vl.ScrollUp(1)

@@ -30,6 +30,7 @@ type TreeView struct {
 	flat         []flatNode
 	selectedIdx  int
 	scrollOffset int
+	focused      bool
 	normalStyle  style.Style
 	selectStyle  style.Style
 	iconStyle    style.Style
@@ -122,8 +123,26 @@ func (tv *TreeView) ToggleExpand() *TreeView {
 	return tv
 }
 
+// Focus gives keyboard focus to the tree view (implements tea.Focusable).
+func (tv *TreeView) Focus() {
+	tv.focused = true
+}
+
+// Blur removes keyboard focus from the tree view (implements tea.Focusable).
+func (tv *TreeView) Blur() {
+	tv.focused = false
+}
+
+// Focused returns whether the tree view is focused (implements tea.Focusable).
+func (tv *TreeView) Focused() bool {
+	return tv.focused
+}
+
 // HandleKey handles navigation within the tree.
 func (tv *TreeView) HandleKey(key input.Key) bool {
+	if key.IsRelease() {
+		return false
+	}
 	switch key.Type {
 	case input.KeyUp:
 		tv.SelectPrev()

@@ -119,6 +119,21 @@ func (b *Button) IsFocused() bool {
 	return b.focused
 }
 
+// Focus gives keyboard focus to the button (implements tea.Focusable).
+func (b *Button) Focus() {
+	b.focused = true
+}
+
+// Blur removes keyboard focus from the button (implements tea.Focusable).
+func (b *Button) Blur() {
+	b.focused = false
+}
+
+// Focused returns whether the button is focused (implements tea.Focusable).
+func (b *Button) Focused() bool {
+	return b.focused
+}
+
 // SetOnClick configures the click callback.
 func (b *Button) SetOnClick(fn func()) *Button {
 	b.onClick = fn
@@ -201,14 +216,14 @@ func (b *Button) Click() *Button {
 
 // HandleKey processes keyboard activation (Enter, Space, or hotkey).
 func (b *Button) HandleKey(key input.Key) bool {
-	if b.disabled {
+	if b.disabled || key.IsRelease() {
 		return false
 	}
 	if b.focused && (key.Type == input.KeyEnter || key.Type == input.KeySpace) {
 		b.Click()
 		return true
 	}
-	if b.hotkey != 0 && key.Type == input.KeyRune && !key.HasCtrl() && !key.HasAlt() {
+	if b.hotkey != 0 && key.Type == input.KeyRune && !key.HasCtrl() && !key.HasAlt() && !key.HasSuper() {
 		if unicode.ToLower(key.Rune) == unicode.ToLower(b.hotkey) {
 			b.Click()
 			return true

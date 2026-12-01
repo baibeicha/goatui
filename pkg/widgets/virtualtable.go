@@ -1,6 +1,9 @@
 package widgets
 
 import (
+	"sort"
+	"strings"
+
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
 	"github.com/baibeicha/goatui/pkg/driver/input"
@@ -140,10 +143,16 @@ type VirtualTable struct {
 	padding           int
 
 	// Data sources
+	allStaticRows  [][]string
 	staticRows     [][]string
 	rowProvider    func(rowIndex int) []string
 	cellRenderer   TableCellRenderer
 	legacyRenderer TableRowRenderer
+
+	// Per-column header alignment overrides (preserves TableColumn struct layout)
+	headerAlignSet []bool
+	headerAligns   []Alignment
+	focused        bool
 
 	// Geometry cache to ensure 0 allocs/op during Draw
 	cachedWidth int
@@ -251,13 +260,120 @@ func (vt *VirtualTable) SetTotalRows(n int) *VirtualTable {
 	return vt
 }
 
+// Focus gives keyboard focus to the table (implements tea.Focusable).
+func (vt *VirtualTable) Focus() {
+	vt.focused = true
+}
+
+// Blur removes keyboard focus from the table (implements tea.Focusable).
+func (vt *VirtualTable) Blur() {
+	vt.focused = false
+}
+
+// Focused returns whether the table is currently focused (implements tea.Focusable).
+func (vt *VirtualTable) Focused() bool {
+	return vt.focused
+}
+
+// SetHeaderAlign explicitly overrides header alignment for a column index.
+// This allows setting HeaderAlign: AlignLeft even when the column's cell Align is AlignRight.
+func (vt *VirtualTable) SetHeaderAlign(col int, align Alignment) *VirtualTable {
+	if col < 0 || col >= len(vt.columns) {
+		return vt
+	}
+	if len(vt.headerAlignSet) < len(vt.columns) {
+		newSet := make([]bool, len(vt.columns))
+		copy(newSet, vt.headerAlignSet)
+		vt.headerAlignSet = newSet
+
+		newAligns := make([]Alignment, len(vt.columns))
+		copy(newAligns, vt.headerAligns)
+		vt.headerAligns = newAligns
+	}
+	vt.headerAlignSet[col] = true
+	vt.headerAligns[col] = align
+	return vt
+}
+
 // SetRows sets static data rows.
 func (vt *VirtualTable) SetRows(rows [][]string) *VirtualTable {
+	vt.allStaticRows = rows
 	vt.staticRows = rows
 	vt.totalRows = len(rows)
 	if vt.selectedRow >= vt.totalRows {
 		vt.selectedRow = max(0, vt.totalRows-1)
 	}
+	return vt
+}
+
+// SortBy sorts static rows by the specified column index.
+func (vt *VirtualTable) SortBy(col int, ascending bool) *VirtualTable {
+	if col < 0 || col >= len(vt.columns) || len(vt.staticRows) <= 1 {
+		return vt
+	}
+	sorted := make([][]string, len(vt.staticRows))
+	copy(sorted, vt.staticRows)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		var a, b string
+		if col < len(sorted[i]) {
+			a = strings.ToLower(sorted[i][col])
+		}
+		if col < len(sorted[j]) {
+			b = strings.ToLower(sorted[j][col])
+		}
+		if ascending {
+			return a < b
+		}
+		return a > b
+	})
+	vt.staticRows = sorted
+	vt.totalRows = len(sorted)
+	if vt.selectedRow >= vt.totalRows {
+		vt.selectedRow = max(0, vt.totalRows-1)
+	}
+	return vt
+}
+
+// Filter filters static rows case-insensitively across all columns.
+// Passing an empty query restores all rows.
+func (vt *VirtualTable) Filter(query string) *VirtualTable {
+	clean := strings.ToLower(strings.TrimSpace(query))
+	if clean == "" {
+		vt.staticRows = vt.allStaticRows
+		vt.totalRows = len(vt.staticRows)
+		vt.selectedRow = 0
+		vt.offset = 0
+		return vt
+	}
+	return vt.FilterFunc(func(row []string) bool {
+		for _, cellVal := range row {
+			if strings.Contains(strings.ToLower(cellVal), clean) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// FilterFunc filters static rows using a custom predicate.
+func (vt *VirtualTable) FilterFunc(predicate func(row []string) bool) *VirtualTable {
+	if predicate == nil {
+		vt.staticRows = vt.allStaticRows
+		vt.totalRows = len(vt.staticRows)
+		vt.selectedRow = 0
+		vt.offset = 0
+		return vt
+	}
+	filtered := make([][]string, 0, len(vt.allStaticRows))
+	for _, row := range vt.allStaticRows {
+		if predicate(row) {
+			filtered = append(filtered, row)
+		}
+	}
+	vt.staticRows = filtered
+	vt.totalRows = len(filtered)
+	vt.selectedRow = 0
+	vt.offset = 0
 	return vt
 }
 
@@ -329,6 +445,9 @@ func (vt *VirtualTable) ScrollToBottom() {
 
 // HandleKey processes keyboard navigation for the table (Up/Down, PgUp/PgDn, Home/End, j/k/g/G).
 func (vt *VirtualTable) HandleKey(k input.Key, pageSize int) bool {
+	if k.IsRelease() {
+		return false
+	}
 	if pageSize <= 0 {
 		pageSize = 10
 	}
@@ -353,7 +472,7 @@ func (vt *VirtualTable) HandleKey(k input.Key, pageSize int) bool {
 		vt.ScrollToBottom()
 		return true
 	case input.KeyRune:
-		if !k.HasCtrl() && !k.HasAlt() {
+		if !k.HasCtrl() && !k.HasAlt() && !k.HasSuper() {
 			switch k.Rune {
 			case 'k':
 				vt.ScrollUp(1)
@@ -472,6 +591,9 @@ func (vt *VirtualTable) calculateLayout(totalWidth int, colX, colW []int) {
 		availWidth -= 2 // 1 left, 1 right border
 		startX = 1
 	}
+	if availWidth < 0 {
+		availWidth = 0
+	}
 
 	sepWidth := 0
 	if vt.border.HasColSep {
@@ -479,8 +601,8 @@ func (vt *VirtualTable) calculateLayout(totalWidth int, colX, colW []int) {
 	}
 	totalSepWidth := (n - 1) * sepWidth
 	contentWidth := availWidth - totalSepWidth
-	if contentWidth < n {
-		contentWidth = n
+	if contentWidth < 0 {
+		contentWidth = 0
 	}
 
 	sumFixed := 0
@@ -535,9 +657,19 @@ func (vt *VirtualTable) calculateLayout(totalWidth int, colX, colW []int) {
 		}
 	}
 
+	// Clip column widths to prevent horizontal bleed on narrow buffer widths
+	rightLimit := startX + availWidth
 	currX := startX
 	for i := range vt.columns {
+		if currX >= rightLimit {
+			colX[i] = rightLimit
+			colW[i] = 0
+			continue
+		}
 		colX[i] = currX
+		if currX+colW[i] > rightLimit {
+			colW[i] = rightLimit - currX
+		}
 		currX += colW[i] + sepWidth
 	}
 }
@@ -584,6 +716,10 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	currY := area.Y
 	borderFg := vt.borderStyle.GetFg()
 	borderBg := vt.borderStyle.GetBg()
+	innerRight := area.Right()
+	if vt.border.HasOuter {
+		innerRight = max(area.X, area.Right()-1)
+	}
 
 	// 1. Draw Top Border (if HasOuter)
 	if vt.border.HasOuter && currY < area.Bottom() {
@@ -593,11 +729,13 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 			for cx := 0; cx < colW[i]; cx++ {
 				buf.SetRune(baseX+cx, currY, vt.border.Top, borderFg, borderBg, cell.AttrNone)
 			}
-			if i < nCols-1 && vt.border.HasColSep {
+			if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 				buf.SetRune(baseX+colW[i], currY, vt.border.TopCross, borderFg, borderBg, cell.AttrNone)
 			}
 		}
-		buf.SetRune(area.Right()-1, currY, vt.border.TopRight, borderFg, borderBg, cell.AttrNone)
+		if area.Width >= 2 {
+			buf.SetRune(area.Right()-1, currY, vt.border.TopRight, borderFg, borderBg, cell.AttrNone)
+		}
 		currY++
 	}
 
@@ -605,19 +743,23 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	if currY < area.Bottom() {
 		if vt.border.HasOuter {
 			buf.SetRune(area.X, currY, vt.border.Left, borderFg, borderBg, cell.AttrNone)
-			buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			if area.Width >= 2 {
+				buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			}
 		}
 
 		for i, col := range vt.columns {
 			baseX := area.X + colX[i]
 			cellRect := buffer.NewRect(baseX, currY, colW[i], 1)
 			align := col.HeaderAlign
-			if align == AlignLeft && col.Align != AlignLeft {
+			if i < len(vt.headerAlignSet) && vt.headerAlignSet[i] {
+				align = vt.headerAligns[i]
+			} else if align == AlignLeft && col.Align != AlignLeft {
 				align = col.Align
 			}
 			RenderCellText(buf, cellRect, col.Title, align, vt.padding, vt.headerStyle.GetFg(), vt.headerStyle.GetBg(), vt.headerStyle.GetModifier())
 
-			if i < nCols-1 && vt.border.HasColSep {
+			if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 				buf.SetRune(baseX+colW[i], currY, vt.border.ColSep, borderFg, borderBg, cell.AttrNone)
 			}
 		}
@@ -631,7 +773,9 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 
 		if vt.border.HasOuter {
 			buf.SetRune(area.X, currY, vt.border.HeaderLeft, hBorderFg, hBorderBg, cell.AttrNone)
-			buf.SetRune(area.Right()-1, currY, vt.border.HeaderRight, hBorderFg, hBorderBg, cell.AttrNone)
+			if area.Width >= 2 {
+				buf.SetRune(area.Right()-1, currY, vt.border.HeaderRight, hBorderFg, hBorderBg, cell.AttrNone)
+			}
 		}
 
 		for i := 0; i < nCols; i++ {
@@ -639,7 +783,7 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 			for cx := 0; cx < colW[i]; cx++ {
 				buf.SetRune(baseX+cx, currY, vt.border.HeaderSep, hBorderFg, hBorderBg, cell.AttrNone)
 			}
-			if i < nCols-1 && vt.border.HasColSep {
+			if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 				buf.SetRune(baseX+colW[i], currY, vt.border.HeaderCross, hBorderFg, hBorderBg, cell.AttrNone)
 			}
 		}
@@ -691,7 +835,9 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 
 		if vt.border.HasOuter {
 			buf.SetRune(area.X, currY, vt.border.Left, borderFg, borderBg, cell.AttrNone)
-			buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			if area.Width >= 2 {
+				buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			}
 		}
 
 		// Backward-compatible TableRowRenderer
@@ -713,26 +859,28 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 			baseX := area.X + colX[i]
 			cellRect := buffer.NewRect(baseX, currY, colW[i], 1)
 
-			handled := false
-			if vt.cellRenderer != nil {
-				handled = vt.cellRenderer(buf, col, cellRect, r, i, isSelected)
-			}
-
-			if !handled {
-				val := ""
-				if i < len(rowValues) {
-					val = rowValues[i]
+			if colW[i] > 0 {
+				handled := false
+				if vt.cellRenderer != nil {
+					handled = vt.cellRenderer(buf, col, cellRect, r, i, isSelected)
 				}
 
-				textToDraw := val
-				if i == 0 && isSelected && vt.selectionPrefix != "" {
-					textToDraw = vt.selectionPrefix + val
-				}
+				if !handled {
+					val := ""
+					if i < len(rowValues) {
+						val = rowValues[i]
+					}
 
-				RenderCellText(buf, cellRect, textToDraw, col.Align, vt.padding, st.GetFg(), st.GetBg(), st.GetModifier())
+					textToDraw := val
+					if i == 0 && isSelected && vt.selectionPrefix != "" {
+						textToDraw = vt.selectionPrefix + val
+					}
+
+					RenderCellText(buf, cellRect, textToDraw, col.Align, vt.padding, st.GetFg(), st.GetBg(), st.GetModifier())
+				}
 			}
 
-			if i < nCols-1 && vt.border.HasColSep {
+			if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 				buf.SetRune(baseX+colW[i], currY, vt.border.ColSep, borderFg, borderBg, cell.AttrNone)
 			}
 		}
@@ -742,7 +890,9 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	for ; currY < bottomLimit; currY++ {
 		if vt.border.HasOuter {
 			buf.SetRune(area.X, currY, vt.border.Left, borderFg, borderBg, cell.AttrNone)
-			buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			if area.Width >= 2 {
+				buf.SetRune(area.Right()-1, currY, vt.border.Right, borderFg, borderBg, cell.AttrNone)
+			}
 		}
 		for i := 0; i < nCols; i++ {
 			baseX := area.X + colX[i]
@@ -750,7 +900,7 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 			for cx := 0; cx < cellRect.Width; cx++ {
 				buf.SetRune(cellRect.X+cx, cellRect.Y, ' ', cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
 			}
-			if i < nCols-1 && vt.border.HasColSep {
+			if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 				buf.SetRune(baseX+colW[i], currY, vt.border.ColSep, borderFg, borderBg, cell.AttrNone)
 			}
 		}
@@ -764,17 +914,20 @@ func (vt *VirtualTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 
 func (vt *VirtualTable) drawBottomBorder(buf *buffer.Buffer, area buffer.Rect, colX, colW []int, y int, fg, bg cell.Color) {
 	nCols := len(vt.columns)
+	innerRight := max(area.X, area.Right()-1)
 	buf.SetRune(area.X, y, vt.border.BottomLeft, fg, bg, cell.AttrNone)
 	for i := 0; i < nCols; i++ {
 		baseX := area.X + colX[i]
 		for cx := 0; cx < colW[i]; cx++ {
 			buf.SetRune(baseX+cx, y, vt.border.Bottom, fg, bg, cell.AttrNone)
 		}
-		if i < nCols-1 && vt.border.HasColSep {
+		if i < nCols-1 && vt.border.HasColSep && colW[i] > 0 && baseX+colW[i] < innerRight {
 			buf.SetRune(baseX+colW[i], y, vt.border.BottomCross, fg, bg, cell.AttrNone)
 		}
 	}
-	buf.SetRune(area.Right()-1, y, vt.border.BottomRight, fg, bg, cell.AttrNone)
+	if area.Width >= 2 {
+		buf.SetRune(area.Right()-1, y, vt.border.BottomRight, fg, bg, cell.AttrNone)
+	}
 }
 
 // RenderCellText draws aligned and padded text inside cellRect, clipping overflow and appending '…' if truncated.

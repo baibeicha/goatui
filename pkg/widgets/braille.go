@@ -32,6 +32,12 @@ type BrailleCanvas struct {
 
 // NewBrailleCanvas creates a subpixel canvas spanning width x height terminal cells.
 func NewBrailleCanvas(widthCells, heightCells int) *BrailleCanvas {
+	if widthCells < 0 {
+		widthCells = 0
+	}
+	if heightCells < 0 {
+		heightCells = 0
+	}
 	return &BrailleCanvas{
 		widthCells:  widthCells,
 		heightCells: heightCells,

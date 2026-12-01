@@ -1,6 +1,8 @@
 package widgets
 
 import (
+	"bytes"
+	"encoding/csv"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -181,22 +183,43 @@ func (dg *DataGridWidget) ExportCSV(path string) error {
 		return err
 	}
 
-	var sb strings.Builder
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+
 	colNames := make([]string, len(dg.Columns))
 	for i, c := range dg.Columns {
-		colNames[i] = fmt.Sprintf("%q", c.Name)
+		colNames[i] = c.Name
 	}
-	sb.WriteString(strings.Join(colNames, ",") + "\n")
+	if err := w.Write(colNames); err != nil {
+		return err
+	}
 
 	for _, row := range dg.FilteredRows {
-		escaped := make([]string, len(row))
-		for i, v := range row {
-			escaped[i] = fmt.Sprintf("%q", v)
+		if err := w.Write(row); err != nil {
+			return err
 		}
-		sb.WriteString(strings.Join(escaped, ",") + "\n")
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return err
 	}
 
-	return os.WriteFile(path, []byte(sb.String()), 0644)
+	return os.WriteFile(path, buf.Bytes(), 0644)
+}
+
+func drawGridText(buf *buffer.Buffer, x, y, maxX int, text string, fg, bg cell.Color, mod cell.Modifier) {
+	currX := x
+	for _, r := range text {
+		rw := buffer.RuneWidth(r)
+		if rw == 0 {
+			continue
+		}
+		if currX+rw > maxX {
+			break
+		}
+		buf.SetRune(currX, y, r, fg, bg, mod)
+		currX += rw
+	}
 }
 
 // Render draws the DataGrid tabular view into a GoatUI buffer.
@@ -215,10 +238,24 @@ func (dg *DataGridWidget) Render(buf *buffer.Buffer, startX, startY, width, heig
 	// Header row
 	headerY := startY
 	colW := width / (len(dg.Columns) + 1)
+	maxCellW := 0
+	for _, col := range dg.Columns {
+		w := buffer.StringWidth(col.Name) + 4
+		if w > maxCellW {
+			maxCellW = w
+		}
+	}
 	if colW < 8 {
 		colW = 8
 	}
+	if maxCellW > colW && len(dg.Columns) > 0 {
+		availPerCol := (width - 4) / len(dg.Columns)
+		if availPerCol > colW {
+			colW = min(maxCellW, availPerCol)
+		}
+	}
 
+	maxRight := startX + width
 	currX := startX + 4
 	for _, col := range dg.Columns {
 		badge := "  "
@@ -228,11 +265,8 @@ func (dg *DataGridWidget) Render(buf *buffer.Buffer, startX, startY, width, heig
 			badge = "🔗"
 		}
 		hdr := fmt.Sprintf("%s %s", badge, col.Name)
-		for i, r := range []rune(hdr) {
-			if currX+i < startX+width {
-				buf.SetRune(currX+i, headerY, r, th.HeaderFg, th.HeaderBg, cell.AttrBold)
-			}
-		}
+		colRight := min(maxRight, currX+colW-1)
+		drawGridText(buf, currX, headerY, colRight, hdr, th.HeaderFg, th.HeaderBg, cell.AttrBold)
 		currX += colW
 	}
 
@@ -254,20 +288,15 @@ func (dg *DataGridWidget) Render(buf *buffer.Buffer, startX, startY, width, heig
 
 		// Row number
 		rNum := fmt.Sprintf("%2d", dg.Page*dg.PageSize+rIdx+1)
-		for i, r := range rNum {
-			buf.SetRune(startX+1+i, rowY, r, th.MutedFg, rowBg, cell.AttrNone)
-		}
+		drawGridText(buf, startX+1, rowY, maxRight, rNum, th.MutedFg, rowBg, cell.AttrNone)
 
 		cPos := startX + 4
 		for cIdx, val := range row {
 			if cIdx >= len(dg.Columns) {
 				break
 			}
-			for i, r := range []rune(val) {
-				if cPos+i < startX+width && i < colW-2 {
-					buf.SetRune(cPos+i, rowY, r, rowFg, rowBg, cell.AttrNone)
-				}
-			}
+			cellRight := min(maxRight, cPos+colW-1)
+			drawGridText(buf, cPos, rowY, cellRight, val, rowFg, rowBg, cell.AttrNone)
 			cPos += colW
 		}
 	}

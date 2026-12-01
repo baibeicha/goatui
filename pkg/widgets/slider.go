@@ -108,6 +108,21 @@ func (s *Slider) SetFocused(f bool) *Slider {
 	return s
 }
 
+// Focus gives keyboard focus to the slider (implements tea.Focusable).
+func (s *Slider) Focus() {
+	s.focused = true
+}
+
+// Blur removes keyboard focus from the slider (implements tea.Focusable).
+func (s *Slider) Blur() {
+	s.focused = false
+}
+
+// Focused returns whether the slider is focused (implements tea.Focusable).
+func (s *Slider) Focused() bool {
+	return s.focused
+}
+
 // SetDisabled sets disabled state.
 func (s *Slider) SetDisabled(d bool) *Slider {
 	s.disabled = d
@@ -122,7 +137,7 @@ func (s *Slider) SetOnChange(fn func(val float64)) *Slider {
 
 // HandleKey handles arrow key navigation.
 func (s *Slider) HandleKey(key input.Key) bool {
-	if !s.focused || s.disabled {
+	if !s.focused || s.disabled || key.IsRelease() {
 		return false
 	}
 	switch key.Type {

@@ -108,6 +108,7 @@ func NewCheckboxGroup(items ...CheckboxItem) *CheckboxGroup {
 // SetItems updates the checkbox items in the group.
 func (cg *CheckboxGroup) SetItems(items []CheckboxItem) *CheckboxGroup {
 	cg.items = items
+	cg.itemBounds = nil
 	if cg.focusedIdx >= len(items) {
 		cg.focusedIdx = max(0, len(items)-1)
 	}
@@ -325,6 +326,9 @@ func (cg *CheckboxGroup) SetMarkers(checked, unchecked, indeterminate string) *C
 
 // HandleKey handles navigation and toggling of checkboxes.
 func (cg *CheckboxGroup) HandleKey(key input.Key) bool {
+	if key.IsRelease() {
+		return false
+	}
 	switch key.Type {
 	case input.KeyLeft, input.KeyUp:
 		cg.FocusPrev()
@@ -349,7 +353,7 @@ func (cg *CheckboxGroup) HandleKey(key input.Key) bool {
 			return true
 		}
 	case input.KeyRune:
-		if !key.HasCtrl() && !key.HasAlt() {
+		if !key.HasCtrl() && !key.HasAlt() && !key.HasSuper() {
 			for i, item := range cg.items {
 				if item.Hotkey != 0 && unicode.ToLower(item.Hotkey) == unicode.ToLower(key.Rune) {
 					cg.focusedIdx = i
@@ -658,6 +662,21 @@ func (c *Checkbox) SetFocused(focused bool) *Checkbox {
 	return c
 }
 
+// Focus gives keyboard focus to the checkbox (implements tea.Focusable).
+func (c *Checkbox) Focus() {
+	c.focused = true
+}
+
+// Blur removes keyboard focus from the checkbox (implements tea.Focusable).
+func (c *Checkbox) Blur() {
+	c.focused = false
+}
+
+// Focused returns whether the checkbox is focused (implements tea.Focusable).
+func (c *Checkbox) Focused() bool {
+	return c.focused
+}
+
 // SetOnChange registers a callback on state change.
 func (c *Checkbox) SetOnChange(fn func(checked bool)) *Checkbox {
 	c.onChange = fn
@@ -666,7 +685,7 @@ func (c *Checkbox) SetOnChange(fn func(checked bool)) *Checkbox {
 
 // HandleKey processes keyboard toggling when focused.
 func (c *Checkbox) HandleKey(key input.Key) bool {
-	if !c.focused {
+	if !c.focused || key.IsRelease() {
 		return false
 	}
 	switch key.Type {

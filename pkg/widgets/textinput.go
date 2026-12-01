@@ -307,12 +307,13 @@ func (ti *TextInput) deleteWordLeft() {
 
 // HandleKey processes a keyboard event. Returns true if the key modified state.
 func (ti *TextInput) HandleKey(k input.Key) bool {
-	if !ti.focused {
+	if !ti.focused || k.IsRelease() {
 		return false
 	}
 
 	isCtrl := k.HasCtrl()
 	isAlt := k.HasAlt()
+	isSuper := k.HasSuper()
 
 	// Ctrl/Alt word navigation and deletion shortcuts
 	if isCtrl || isAlt {
@@ -395,11 +396,13 @@ func (ti *TextInput) HandleKey(k input.Key) bool {
 			return true
 		}
 	case input.KeySpace:
-		ti.insertRune(' ')
-		ti.onContentChanged()
-		return true
+		if !isCtrl && !isAlt && !isSuper {
+			ti.insertRune(' ')
+			ti.onContentChanged()
+			return true
+		}
 	case input.KeyRune:
-		if k.Rune != 0 && !isCtrl && !isAlt {
+		if k.Rune != 0 && !isCtrl && !isAlt && !isSuper {
 			ti.insertRune(k.Rune)
 			ti.onContentChanged()
 			return true
@@ -502,21 +505,19 @@ func (ti *TextInput) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	for {
 		cursorVisualCol := 0
 		for i := ti.scrollOffset; i < ti.cursor && i < len(displayRunes); i++ {
-			w := buffer.RuneWidth(displayRunes[i])
-			if w == 0 {
-				w = 1
-			}
-			cursorVisualCol += w
+			cursorVisualCol += buffer.RuneWidth(displayRunes[i])
 		}
 		cursorW := 1
 		if ti.cursor < len(displayRunes) {
-			cursorW = buffer.RuneWidth(displayRunes[ti.cursor])
-			if cursorW == 0 {
-				cursorW = 1
+			if w := buffer.RuneWidth(displayRunes[ti.cursor]); w > 0 {
+				cursorW = w
 			}
 		}
 		if cursorVisualCol+cursorW > availWidth && ti.scrollOffset < ti.cursor {
 			ti.scrollOffset++
+			for ti.scrollOffset < ti.cursor && buffer.RuneWidth(displayRunes[ti.scrollOffset]) == 0 {
+				ti.scrollOffset++
+			}
 		} else {
 			break
 		}
@@ -525,17 +526,10 @@ func (ti *TextInput) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	// Avoid leaving empty space when text fits completely
 	totalW := 0
 	for i := ti.scrollOffset; i < len(displayRunes); i++ {
-		w := buffer.RuneWidth(displayRunes[i])
-		if w == 0 {
-			w = 1
-		}
-		totalW += w
+		totalW += buffer.RuneWidth(displayRunes[i])
 	}
 	for ti.scrollOffset > 0 && totalW < availWidth {
 		prevW := buffer.RuneWidth(displayRunes[ti.scrollOffset-1])
-		if prevW == 0 {
-			prevW = 1
-		}
 		if totalW+prevW <= availWidth {
 			ti.scrollOffset--
 			totalW += prevW
@@ -549,9 +543,6 @@ func (ti *TextInput) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	curW := 0
 	for i := ti.scrollOffset; i < len(displayRunes); i++ {
 		rw := buffer.RuneWidth(displayRunes[i])
-		if rw == 0 {
-			rw = 1
-		}
 		if curW+rw > availWidth {
 			break
 		}
@@ -575,17 +566,16 @@ func (ti *TextInput) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	if ti.focused {
 		cursorVisualX := curX
 		for i := ti.scrollOffset; i < ti.cursor && i < len(displayRunes); i++ {
-			w := buffer.RuneWidth(displayRunes[i])
-			if w == 0 {
-				w = 1
-			}
-			cursorVisualX += w
+			cursorVisualX += buffer.RuneWidth(displayRunes[i])
 		}
 
 		if cursorVisualX < area.Right() {
 			cursorRune := ' '
-			if ti.cursor < len(displayRunes) {
-				cursorRune = displayRunes[ti.cursor]
+			for j := ti.cursor; j < len(displayRunes); j++ {
+				if buffer.RuneWidth(displayRunes[j]) > 0 {
+					cursorRune = displayRunes[j]
+					break
+				}
 			}
 			buf.SetRune(cursorVisualX, area.Y, cursorRune, textFg, textBg, cell.AttrReverse)
 		}
@@ -648,10 +638,7 @@ func (ti *TextInput) HandleMouse(msg tea.MouseMsg, area buffer.Rect) bool {
 		currX := 0
 		for i := ti.scrollOffset; i < len(runes); i++ {
 			w := buffer.RuneWidth(runes[i])
-			if w == 0 {
-				w = 1
-			}
-			if currX+w > relX {
+			if w > 0 && currX+w > relX {
 				break
 			}
 			currX += w

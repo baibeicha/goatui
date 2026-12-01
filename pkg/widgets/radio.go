@@ -96,6 +96,7 @@ func NewRadioGroup(items ...RadioItem) *RadioGroup {
 // SetItems replaces items in the radio group.
 func (rg *RadioGroup) SetItems(items []RadioItem) *RadioGroup {
 	rg.items = items
+	rg.itemBounds = nil
 	if rg.focusedIdx >= len(items) {
 		rg.focusedIdx = max(0, len(items)-1)
 	}
@@ -228,6 +229,9 @@ func (rg *RadioGroup) SetOnSelect(fn func(item RadioItem)) *RadioGroup {
 
 // HandleKey processes keyboard navigation and selection.
 func (rg *RadioGroup) HandleKey(key input.Key) bool {
+	if key.IsRelease() {
+		return false
+	}
 	switch key.Type {
 	case input.KeyUp, input.KeyLeft:
 		rg.FocusPrev()
@@ -260,7 +264,7 @@ func (rg *RadioGroup) HandleKey(key input.Key) bool {
 			}
 		}
 	case input.KeyRune:
-		if !key.HasCtrl() && !key.HasAlt() {
+		if !key.HasCtrl() && !key.HasAlt() && !key.HasSuper() {
 			for i, it := range rg.items {
 				if it.Hotkey != 0 && unicode.ToLower(it.Hotkey) == unicode.ToLower(key.Rune) {
 					if !it.Disabled {
@@ -495,6 +499,21 @@ func (rb *RadioButton) SetFocused(focused bool) *RadioButton {
 	return rb
 }
 
+// Focus gives keyboard focus to the radio button (implements tea.Focusable).
+func (rb *RadioButton) Focus() {
+	rb.focused = true
+}
+
+// Blur removes keyboard focus from the radio button (implements tea.Focusable).
+func (rb *RadioButton) Blur() {
+	rb.focused = false
+}
+
+// Focused returns whether the radio button is focused (implements tea.Focusable).
+func (rb *RadioButton) Focused() bool {
+	return rb.focused
+}
+
 // SetDisabled sets disabled state.
 func (rb *RadioButton) SetDisabled(d bool) *RadioButton {
 	rb.disabled = d
@@ -525,7 +544,7 @@ func (rb *RadioButton) SetOnChange(fn func(selected bool)) *RadioButton {
 
 // HandleKey handles Enter/Space selection.
 func (rb *RadioButton) HandleKey(key input.Key) bool {
-	if !rb.focused || rb.disabled {
+	if !rb.focused || rb.disabled || key.IsRelease() {
 		return false
 	}
 	switch key.Type {

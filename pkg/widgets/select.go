@@ -145,6 +145,21 @@ func (s *Select) SetFocused(f bool) *Select {
 	return s
 }
 
+// Focus gives keyboard focus to the select widget (implements tea.Focusable).
+func (s *Select) Focus() {
+	s.focused = true
+}
+
+// Blur removes keyboard focus from the select widget (implements tea.Focusable).
+func (s *Select) Blur() {
+	s.focused = false
+}
+
+// Focused returns whether the select widget is focused (implements tea.Focusable).
+func (s *Select) Focused() bool {
+	return s.focused
+}
+
 // IsOpen returns whether dropdown popup is expanded.
 func (s *Select) IsOpen() bool {
 	return s.isOpen
@@ -167,7 +182,7 @@ func (s *Select) SetOnSelect(fn func(item SelectItem)) *Select {
 
 // HandleKey handles navigation and selection.
 func (s *Select) HandleKey(key input.Key) bool {
-	if !s.focused {
+	if !s.focused || key.IsRelease() {
 		return false
 	}
 
@@ -370,9 +385,6 @@ func (s *Select) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	for i := 0; i < itemsToDraw; i++ {
 		s.itemBounds[i] = buffer.NewRect(inner.X, inner.Y+i, inner.Width, 1)
 	}
-
-	// Draw popup immediately for local/non-overlay rendering paths
-	s.drawPopup(buf)
 
 	// Enqueue overlay pass to ensure the popup renders above sibling widgets drawn later in the tree
 	buf.AddOverlay(func(b *buffer.Buffer) {

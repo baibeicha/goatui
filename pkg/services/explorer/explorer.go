@@ -84,6 +84,28 @@ func FormatSize(bytes int64) string {
 	return fmt.Sprintf("%.1f GB", float64(bytes)/(1024.0*1024.0*1024.0))
 }
 
+// dirLoadedMsg delivers the result of an asynchronous directory listing.
+type dirLoadedMsg struct {
+	gen     uint64
+	dirPath string
+	prevDir string
+	entries []Entry
+	err     error
+}
+
+// previewLoadedMsg delivers the result of an asynchronous file/directory preview read.
+type previewLoadedMsg struct {
+	gen         uint64
+	entry       Entry
+	previewType PreviewType
+	dirItemCnt  int
+	dirTotalSz  int64
+	textLines   []string
+	hexDump     []string
+	rawBytes    []byte
+	err         error
+}
+
 // FileExplorerScreen provides an interactive dual-pane file explorer with live media and text inspection.
 type FileExplorerScreen struct {
 	window.BaseScreen
@@ -93,6 +115,12 @@ type FileExplorerScreen struct {
 	filteredEntries []Entry
 	selected        int
 	offset          int
+
+	// Async loading generations & states
+	dirGen         uint64
+	previewGen     uint64
+	dirLoading     bool
+	previewLoading bool
 
 	// Interactive Address Bar state
 	isEditingPath bool
@@ -202,10 +230,10 @@ func (s *FileExplorerScreen) OnMount(ctx *router.RouteContext) {
 	}
 }
 
-// loadDirectory reads, filters, and sorts directory entries.
+// loadDirectory reads, filters, and sorts directory entries synchronously (used for initial load/direct calls).
 func (s *FileExplorerScreen) loadDirectory(dirPath string) {
 	cleanDir := filepath.Clean(dirPath)
-	dirEntries, err := os.ReadDir(cleanDir)
+	entries, err := readSortedDirEntries(cleanDir)
 	if err != nil {
 		s.allEntries = []Entry{{
 			Name:  fmt.Sprintf("[Error reading directory: %v]", err),
@@ -219,8 +247,17 @@ func (s *FileExplorerScreen) loadDirectory(dirPath string) {
 
 	s.currentDir = cleanDir
 	s.pathInput.SetValue(cleanDir)
-	entries := make([]Entry, 0, len(dirEntries))
+	s.allEntries = entries
+	s.applyFilter()
+}
 
+func readSortedDirEntries(cleanDir string) ([]Entry, error) {
+	dirEntries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]Entry, 0, len(dirEntries))
 	for _, d := range dirEntries {
 		info, err := d.Info()
 		if err != nil {
@@ -244,13 +281,41 @@ func (s *FileExplorerScreen) loadDirectory(dirPath string) {
 		}
 		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
 	})
+	return entries, nil
+}
 
-	s.allEntries = entries
-	s.applyFilter()
+func (s *FileExplorerScreen) loadDirectoryAsync(dirPath string) tea.Cmd {
+	cleanDir := filepath.Clean(dirPath)
+	prevDir := s.currentDir
+	s.dirGen++
+	gen := s.dirGen
+	s.dirLoading = true
+	s.currentDir = cleanDir
+	s.pathInput.SetValue(cleanDir)
+
+	return func() tea.Msg {
+		entries, err := readSortedDirEntries(cleanDir)
+		return dirLoadedMsg{
+			gen:     gen,
+			dirPath: cleanDir,
+			prevDir: prevDir,
+			entries: entries,
+			err:     err,
+		}
+	}
 }
 
 // applyFilter filters allEntries based on filterInput into filteredEntries.
 func (s *FileExplorerScreen) applyFilter() {
+	s.applyFilterOnly()
+	if len(s.filteredEntries) > 0 {
+		s.loadPreview(s.filteredEntries[s.selected])
+	} else {
+		s.previewType = PreviewNone
+	}
+}
+
+func (s *FileExplorerScreen) applyFilterOnly() {
 	query := strings.TrimSpace(strings.ToLower(s.filterInput.Value()))
 	if query == "" {
 		s.filteredEntries = s.allEntries
@@ -268,11 +333,138 @@ func (s *FileExplorerScreen) applyFilter() {
 		s.selected = max(0, len(s.filteredEntries)-1)
 	}
 	s.offset = 0
+}
 
-	if len(s.filteredEntries) > 0 {
-		s.loadPreview(s.filteredEntries[s.selected])
-	} else {
+func (s *FileExplorerScreen) loadPreviewAsync(entry Entry) tea.Cmd {
+	s.previewGen++
+	gen := s.previewGen
+	s.previewLoading = true
+	s.previewFile = entry.Path
+
+	return func() tea.Msg {
+		msg := previewLoadedMsg{
+			gen:   gen,
+			entry: entry,
+		}
+
+		if entry.IsDir {
+			msg.previewType = PreviewDirectory
+			subEntries, err := os.ReadDir(entry.Path)
+			if err == nil {
+				msg.dirItemCnt = len(subEntries)
+				var totalSz int64
+				for _, sub := range subEntries {
+					if info, err := sub.Info(); err == nil {
+						totalSz += info.Size()
+					}
+				}
+				msg.dirTotalSz = totalSz
+			}
+			return msg
+		}
+
+		ext := strings.ToLower(entry.Ext)
+		if ext == ".gif" {
+			msg.previewType = PreviewVideo
+			return msg
+		}
+		if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" {
+			msg.previewType = PreviewImage
+			return msg
+		}
+
+		f, err := os.Open(entry.Path)
+		if err != nil {
+			msg.previewType = PreviewNone
+			msg.err = err
+			return msg
+		}
+		defer f.Close()
+
+		buf := make([]byte, 4096)
+		n, _ := f.Read(buf)
+		if n == 0 {
+			msg.previewType = PreviewText
+			msg.textLines = []string{"<Empty file>"}
+			return msg
+		}
+
+		isBinary := false
+		for i := 0; i < n; i++ {
+			if buf[i] == 0 {
+				isBinary = true
+				break
+			}
+		}
+
+		if isBinary {
+			msg.previewType = PreviewHex
+			msg.hexDump = formatHexDump(buf[:n])
+		} else {
+			msg.previewType = PreviewText
+			lines := strings.Split(string(buf[:n]), "\n")
+			if len(lines) > 100 {
+				lines = lines[:100]
+			}
+			msg.textLines = lines
+		}
+		return msg
+	}
+}
+
+func (s *FileExplorerScreen) applyPreviewResult(m previewLoadedMsg) {
+	s.previewLoading = false
+	s.previewFile = m.entry.Path
+	s.previewType = m.previewType
+
+	switch m.previewType {
+	case PreviewDirectory:
+		s.dirItemCnt = m.dirItemCnt
+		s.dirTotalSz = m.dirTotalSz
+	case PreviewVideo:
+		if err := s.videoPlayer.LoadGIF(m.entry.Path); err == nil {
+			s.videoPlayer.Play()
+		} else {
+			s.loadTextOrHexFallback(m.entry.Path)
+		}
+	case PreviewImage:
+		if err := s.imageWidget.LoadFile(m.entry.Path); err != nil {
+			s.loadTextOrHexFallback(m.entry.Path)
+		}
+	case PreviewText:
+		s.textLines = m.textLines
+	case PreviewHex:
+		s.hexDump = m.hexDump
+	default:
 		s.previewType = PreviewNone
+	}
+}
+
+func (s *FileExplorerScreen) loadTextOrHexFallback(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		s.previewType = PreviewNone
+		return
+	}
+	defer f.Close()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n == 0 {
+		s.previewType = PreviewText
+		s.textLines = []string{"<Empty file>"}
+		return
+	}
+	for i := 0; i < n; i++ {
+		if buf[i] == 0 {
+			s.previewType = PreviewHex
+			s.hexDump = formatHexDump(buf[:n])
+			return
+		}
+	}
+	s.previewType = PreviewText
+	s.textLines = strings.Split(string(buf[:n]), "\n")
+	if len(s.textLines) > 100 {
+		s.textLines = s.textLines[:100]
 	}
 }
 
@@ -431,6 +623,33 @@ func (s *FileExplorerScreen) CutSelection() {
 	s.statusMsg = fmt.Sprintf("Cut %d item(s) to clipboard", len(files))
 }
 
+func uniquePasteDest(dir, src string) string {
+	base := filepath.Base(src)
+	dst := filepath.Join(dir, base)
+	samePath := filepath.Clean(src) == filepath.Clean(dst)
+	if samePath {
+		dst = filepath.Join(dir, "copy_"+base)
+	}
+
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return dst
+	}
+
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	prefix := ""
+	if samePath {
+		prefix = "copy_"
+	}
+
+	for idx := 1; ; idx++ {
+		candidate := filepath.Join(dir, fmt.Sprintf("%s%s_%d%s", prefix, stem, idx, ext))
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+}
+
 // PasteClipboard pastes files from clipboard into current directory.
 func (s *FileExplorerScreen) PasteClipboard() {
 	if len(s.clipboard) == 0 {
@@ -439,11 +658,14 @@ func (s *FileExplorerScreen) PasteClipboard() {
 	}
 	count := 0
 	for _, src := range s.clipboard {
-		dst := filepath.Join(s.currentDir, filepath.Base(src))
-		if src == dst {
-			dst = filepath.Join(s.currentDir, "copy_"+filepath.Base(src))
-		}
 		if s.clipboardIsCut {
+			dst := filepath.Join(s.currentDir, filepath.Base(src))
+			if filepath.Clean(src) == filepath.Clean(dst) {
+				continue
+			}
+			if _, err := os.Lstat(dst); err == nil {
+				dst = uniquePasteDest(s.currentDir, src)
+			}
 			if err := os.Rename(src, dst); err == nil {
 				count++
 			} else if errCopy := copyPath(src, dst); errCopy == nil {
@@ -451,6 +673,7 @@ func (s *FileExplorerScreen) PasteClipboard() {
 				count++
 			}
 		} else {
+			dst := uniquePasteDest(s.currentDir, src)
 			if err := copyPath(src, dst); err == nil {
 				count++
 			}
@@ -528,7 +751,38 @@ func copyFile(src, dst string) error {
 	return err
 }
 
+func isSameOrDescendant(src, dst string) (bool, error) {
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		return false, err
+	}
+	absDst, err := filepath.Abs(dst)
+	if err != nil {
+		return false, err
+	}
+	if resolved, err := filepath.EvalSymlinks(absSrc); err == nil {
+		absSrc = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(absDst); err == nil {
+		absDst = resolved
+	}
+	rel, err := filepath.Rel(absSrc, absDst)
+	if err != nil {
+		return false, nil
+	}
+	if rel == "." {
+		return true, nil
+	}
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true, nil
+	}
+	return false, nil
+}
+
 func copyDir(src, dst string) error {
+	if cycle, err := isSameOrDescendant(src, dst); err == nil && cycle {
+		return fmt.Errorf("cannot copy directory %q into itself or descendant %q", src, dst)
+	}
 	if err := os.MkdirAll(dst, 0755); err != nil {
 		return err
 	}
@@ -556,10 +810,53 @@ func (s *FileExplorerScreen) IsFiltering() bool {
 	return s.isFiltering
 }
 
-// Update handles interactive keyboard events and timer ticks.
+// ConsumesKey returns true when the explorer is actively capturing keyboard input
+// (address bar editing or live search/filter).
+func (s *FileExplorerScreen) ConsumesKey(k input.Key) bool {
+	return s.isEditingPath || s.isFiltering
+}
+
+// Update handles interactive keyboard events, async I/O results, and timer ticks.
 func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 	switch m := msg.(type) {
+	case dirLoadedMsg:
+		if m.gen != s.dirGen {
+			return s, nil
+		}
+		s.dirLoading = false
+		if m.err != nil {
+			s.allEntries = []Entry{{
+				Name:  fmt.Sprintf("[Error reading directory: %v]", m.err),
+				IsDir: false,
+			}}
+			s.filteredEntries = s.allEntries
+			s.selected = 0
+			s.offset = 0
+			s.previewType = PreviewNone
+			return s, nil
+		}
+		s.currentDir = m.dirPath
+		s.pathInput.SetValue(m.dirPath)
+		s.allEntries = m.entries
+		s.applyFilterOnly()
+		if len(s.filteredEntries) > 0 {
+			return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
+		}
+		s.previewType = PreviewNone
+		return s, nil
+
+	case previewLoadedMsg:
+		if m.gen != s.previewGen {
+			return s, nil
+		}
+		s.applyPreviewResult(m)
+		return s, nil
+
 	case tea.KeyMsg:
+		if m.Key.IsRelease() {
+			return s, nil
+		}
+
 		// 1. If currently editing the Address Bar path
 		if s.isEditingPath {
 			switch m.Key.Type {
@@ -576,7 +873,7 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 					if !filepath.IsAbs(resolved) {
 						resolved = filepath.Join(s.currentDir, resolved)
 					}
-					s.loadDirectory(resolved)
+					return s, s.loadDirectoryAsync(resolved)
 				}
 				return s, nil
 			default:
@@ -591,14 +888,18 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			case input.KeyEsc:
 				s.isFiltering = false
 				s.filterInput.SetValue("")
-				s.applyFilter()
+				s.applyFilterOnly()
+				if len(s.filteredEntries) > 0 {
+					return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
+				}
+				s.previewType = PreviewNone
 				return s, nil
 			case input.KeyEnter:
 				s.isFiltering = false
 				if len(s.filteredEntries) > 0 && s.selected < len(s.filteredEntries) {
 					sel := s.filteredEntries[s.selected]
 					if sel.IsDir {
-						s.loadDirectory(sel.Path)
+						return s, s.loadDirectoryAsync(sel.Path)
 					}
 				}
 				return s, nil
@@ -608,27 +909,33 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 					if s.selected < s.offset {
 						s.offset = s.selected
 					}
-					s.loadPreview(s.filteredEntries[s.selected])
+					return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 				}
 				return s, nil
 			case input.KeyDown:
 				if s.selected < len(s.filteredEntries)-1 {
 					s.selected++
-					s.loadPreview(s.filteredEntries[s.selected])
+					return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 				}
 				return s, nil
 			default:
 				if s.filterInput.HandleKey(m.Key) {
-					s.applyFilter()
+					s.applyFilterOnly()
+					if len(s.filteredEntries) > 0 {
+						return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
+					}
+					s.previewType = PreviewNone
 					return s, nil
 				}
 			}
 		}
 
+		noMods := !m.Key.HasCtrl() && !m.Key.HasAlt() && !m.Key.HasSuper()
+
 		// 3. Normal Explorer Navigation mode
-		// Hotkeys for entering Address Bar editing: Ctrl+L, 'e', or 'l'
-		if (m.Key.Type == input.KeyRune && m.Key.Rune == 'l' && m.Key.Mod.Has(cell.AttrBold)) || // Ctrl+L
-			(m.Key.Type == input.KeyRune && (m.Key.Rune == 'e' || m.Key.Rune == 'E')) {
+		// Hotkeys for entering Address Bar editing: Ctrl+L, 'e', or 'E'
+		if (m.Key.Type == input.KeyRune && m.Key.Rune == 'l' && m.Key.HasCtrl() && !m.Key.HasAlt() && !m.Key.HasSuper()) ||
+			(m.Key.Type == input.KeyRune && noMods && (m.Key.Rune == 'e' || m.Key.Rune == 'E')) {
 			s.isEditingPath = true
 			s.pathInput.SetValue(s.currentDir)
 			s.pathInput.Focus()
@@ -636,7 +943,7 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 
 		// Hotkey for live search/filter: '/'
-		if m.Key.Type == input.KeyRune && m.Key.Rune == '/' {
+		if m.Key.Type == input.KeyRune && noMods && m.Key.Rune == '/' {
 			s.isFiltering = true
 			s.filterInput.Focus()
 			return s, nil
@@ -649,35 +956,35 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if s.selected < s.offset {
 					s.offset = s.selected
 				}
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 		case input.KeyDown:
 			if s.selected < len(s.filteredEntries)-1 {
 				s.selected++
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 		case input.KeyEnter:
 			if len(s.filteredEntries) > 0 && s.selected < len(s.filteredEntries) {
 				sel := s.filteredEntries[s.selected]
 				if sel.IsDir {
-					s.loadDirectory(sel.Path)
+					return s, s.loadDirectoryAsync(sel.Path)
 				}
 			}
 		case input.KeyBackspace, input.KeyLeft:
 			parent := filepath.Dir(s.currentDir)
 			if parent != s.currentDir {
-				s.loadDirectory(parent)
+				return s, s.loadDirectoryAsync(parent)
 			}
 		case input.KeyHome:
 			s.selected = 0
 			s.offset = 0
 			if len(s.filteredEntries) > 0 {
-				s.loadPreview(s.filteredEntries[0])
+				return s, s.loadPreviewAsync(s.filteredEntries[0])
 			}
 		case input.KeyEnd:
 			if len(s.filteredEntries) > 0 {
 				s.selected = len(s.filteredEntries) - 1
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 		case input.KeyPgUp:
 			s.selected = max(0, s.selected-10)
@@ -685,15 +992,15 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				s.offset = s.selected
 			}
 			if len(s.filteredEntries) > 0 {
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 		case input.KeyPgDown:
 			if len(s.filteredEntries) > 0 {
 				s.selected = min(len(s.filteredEntries)-1, s.selected+10)
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 		case input.KeySpace:
-			if len(s.filteredEntries) > 0 && s.selected < len(s.filteredEntries) {
+			if noMods && len(s.filteredEntries) > 0 && s.selected < len(s.filteredEntries) {
 				curPath := s.filteredEntries[s.selected].Path
 				s.selectedMap[curPath] = !s.selectedMap[curPath]
 				if !s.selectedMap[curPath] {
@@ -705,47 +1012,49 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			s.DeleteSelection()
 			return s, nil
 		case input.KeyRune:
-			switch m.Key.Rune {
-			case 'k':
-				if s.selected > 0 {
-					s.selected--
-					if s.selected < s.offset {
-						s.offset = s.selected
+			if noMods {
+				switch m.Key.Rune {
+				case 'k':
+					if s.selected > 0 {
+						s.selected--
+						if s.selected < s.offset {
+							s.offset = s.selected
+						}
+						return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 					}
-					s.loadPreview(s.filteredEntries[s.selected])
+				case 'j':
+					if s.selected < len(s.filteredEntries)-1 {
+						s.selected++
+						return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
+					}
+				case 'h':
+					parent := filepath.Dir(s.currentDir)
+					if parent != s.currentDir {
+						return s, s.loadDirectoryAsync(parent)
+					}
+				case 'r', 'R':
+					return s, s.loadDirectoryAsync(s.currentDir)
+				case 'c', 'C':
+					s.CopySelection()
+				case 'x', 'X':
+					s.CutSelection()
+				case 'v', 'V':
+					s.PasteClipboard()
+				case 'd', 'D':
+					s.DeleteSelection()
+				case 'n', 'N':
+					s.CreateNewFolder("new_folder")
+				case 'p', 'P':
+					if s.previewType == PreviewVideo {
+						s.videoPlayer.Toggle()
+					}
+				case 'f', 'F':
+					mode := (s.imageWidget.ScaleMode() + 1) % 3
+					s.imageWidget.SetScaleMode(mode)
+					s.videoPlayer.SetScaleMode(mode)
+				case 'i', 'I':
+					s.iconMode = s.iconMode.NextMode()
 				}
-			case 'j':
-				if s.selected < len(s.filteredEntries)-1 {
-					s.selected++
-					s.loadPreview(s.filteredEntries[s.selected])
-				}
-			case 'h':
-				parent := filepath.Dir(s.currentDir)
-				if parent != s.currentDir {
-					s.loadDirectory(parent)
-				}
-			case 'r', 'R':
-				s.loadDirectory(s.currentDir)
-			case 'c', 'C':
-				s.CopySelection()
-			case 'x', 'X':
-				s.CutSelection()
-			case 'v', 'V':
-				s.PasteClipboard()
-			case 'd', 'D':
-				s.DeleteSelection()
-			case 'n', 'N':
-				s.CreateNewFolder("new_folder")
-			case 'p', 'P':
-				if s.previewType == PreviewVideo {
-					s.videoPlayer.Toggle()
-				}
-			case 'f', 'F':
-				mode := (s.imageWidget.ScaleMode() + 1) % 3
-				s.imageWidget.SetScaleMode(mode)
-				s.videoPlayer.SetScaleMode(mode)
-			case 'i', 'I':
-				s.iconMode = s.iconMode.NextMode()
 			}
 		}
 
@@ -756,14 +1065,14 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if s.selected < s.offset {
 					s.offset = s.selected
 				}
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 			return s, nil
 		}
 		if m.Button == input.MouseWheelDown {
 			if s.selected < len(s.filteredEntries)-1 {
 				s.selected++
-				s.loadPreview(s.filteredEntries[s.selected])
+				return s, s.loadPreviewAsync(s.filteredEntries[s.selected])
 			}
 			return s, nil
 		}
@@ -774,12 +1083,11 @@ func (s *FileExplorerScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if clickedIdx >= 0 && clickedIdx < len(s.filteredEntries) {
 					if s.selected == clickedIdx && s.filteredEntries[clickedIdx].IsDir {
 						// Second click on directory enters it
-						s.loadDirectory(s.filteredEntries[clickedIdx].Path)
+						return s, s.loadDirectoryAsync(s.filteredEntries[clickedIdx].Path)
 					} else {
 						s.selected = clickedIdx
-						s.loadPreview(s.filteredEntries[clickedIdx])
+						return s, s.loadPreviewAsync(s.filteredEntries[clickedIdx])
 					}
-					return s, nil
 				}
 			}
 		}
@@ -834,8 +1142,9 @@ func (s *FileExplorerScreen) DrawInArea(f *tea.Frame, area buffer.Rect) {
 	addrBox := style.NewStyle().
 		Border(curTheme.Borders.Border).
 		BorderForeground(addrBorderColor).
-		Background(p.Background)
-	addrBox.Draw(f.Buffer, addressArea, addrTitle)
+		Background(p.Background).
+		Title(addrTitle)
+	addrBox.Draw(f.Buffer, addressArea, "")
 
 	innerAddr := addressArea.Inset(1, 1)
 	if !innerAddr.IsEmpty() {
@@ -909,7 +1218,9 @@ func (s *FileExplorerScreen) drawFileList(buf *buffer.Buffer, area buffer.Rect, 
 	p := th.Colors
 
 	title := fmt.Sprintf(" Explorer (%d items) ", len(s.filteredEntries))
-	if s.isFiltering {
+	if s.dirLoading {
+		title = " Explorer (Loading...) "
+	} else if s.isFiltering {
 		title = fmt.Sprintf(" Explorer [Search: %s (%d matches)] ", s.filterInput.Value(), len(s.filteredEntries))
 	}
 
@@ -920,8 +1231,9 @@ func (s *FileExplorerScreen) drawFileList(buf *buffer.Buffer, area buffer.Rect, 
 
 	box := style.NewStyle().
 		Border(th.Borders.Border).
-		BorderForeground(borderColor)
-	box.Draw(buf, area, title)
+		BorderForeground(borderColor).
+		Title(title)
+	box.Draw(buf, area, "")
 
 	inner := area.Inset(1, 1)
 	if inner.IsEmpty() {
@@ -1099,8 +1411,9 @@ func (s *FileExplorerScreen) drawPreview(buf *buffer.Buffer, area buffer.Rect, t
 
 	box := style.NewStyle().
 		Border(th.Borders.Border).
-		BorderForeground(p.Secondary)
-	box.Draw(buf, area, title)
+		BorderForeground(p.Secondary).
+		Title(title)
+	box.Draw(buf, area, "")
 
 	inner := area.Inset(1, 1)
 	if inner.IsEmpty() {
@@ -1119,6 +1432,11 @@ func (s *FileExplorerScreen) drawPreview(buf *buffer.Buffer, area buffer.Rect, t
 				Bg:     p.Background.Value,
 			})
 		}
+	}
+
+	if s.previewLoading {
+		buf.SetString(inner.X+2, inner.Y+2, "Loading preview...", p.Accent, p.Background, cell.AttrItalic)
+		return
 	}
 
 	switch s.previewType {

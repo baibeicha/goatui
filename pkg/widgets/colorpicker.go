@@ -95,7 +95,7 @@ func (cp *ColorPickerModal) OpenForColor(key, label, hexVal string, applyFn func
 
 // HandleKey handles keyboard interaction inside the Color Picker modal.
 func (cp *ColorPickerModal) HandleKey(k input.Key) (handled bool, shouldClose bool) {
-	if !cp.Open {
+	if !cp.Open || k.IsRelease() {
 		return false, false
 	}
 
@@ -168,8 +168,6 @@ func (cp *ColorPickerModal) HandleKey(k input.Key) (handled bool, shouldClose bo
 		if cp.FocusMode == 0 { // Wheel: decrease saturation
 			cp.Sat = math.Max(0.0, cp.Sat-0.08)
 			cp.syncHex()
-		} else if cp.FocusMode == 0 && cp.Sat <= 0.05 {
-			cp.FocusMode = 1
 		}
 		return true, false
 
@@ -193,7 +191,7 @@ func (cp *ColorPickerModal) HandleKey(k input.Key) (handled bool, shouldClose bo
 		}
 
 	case input.KeyRune:
-		if cp.FocusMode == 2 {
+		if cp.FocusMode == 2 && !k.HasCtrl() && !k.HasAlt() && !k.HasSuper() {
 			r := k.Rune
 			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
 				if len(cp.HexInput) < 6 {
@@ -251,12 +249,14 @@ func (cp *ColorPickerModal) HandleMouse(ev input.Mouse, screenW, screenH int) (h
 	instY := startY + modalH - 1
 	if ev.Y == instY && ev.Button == input.MouseLeft && ev.Action == input.MousePress {
 		cancelStr := fmt.Sprintf(" %s ", cp.HintCancel)
-		cancelStartX := startX + modalW - 2 - len([]rune(cancelStr))
-		cancelEndX := cancelStartX + len([]rune(cancelStr))
+		cancelW := buffer.StringWidth(cancelStr)
+		cancelStartX := startX + modalW - 2 - cancelW
+		cancelEndX := cancelStartX + cancelW
 
 		applyStr := fmt.Sprintf(" %s ", cp.HintApply)
-		applyStartX := cancelStartX - len([]rune(applyStr)) - 1
-		applyEndX := applyStartX + len([]rune(applyStr))
+		applyW := buffer.StringWidth(applyStr)
+		applyStartX := cancelStartX - applyW - 1
+		applyEndX := applyStartX + applyW
 
 		if ev.X >= applyStartX && ev.X < applyEndX {
 			if cp.OnApply != nil {
@@ -314,6 +314,30 @@ func (cp *ColorPickerModal) HandleMouse(ev input.Mouse, screenW, screenH int) (h
 	return true, false
 }
 
+func drawColorPickerText(buf *buffer.Buffer, x, y, maxX int, s string, fg, bg cell.Color, mod cell.Modifier) int {
+	currX := x
+	for _, r := range s {
+		rw := buffer.RuneWidth(r)
+		if rw == 0 {
+			continue
+		}
+		if currX+rw > maxX {
+			break
+		}
+		buf.SetRune(currX, y, r, fg, bg, mod)
+		currX += rw
+	}
+	return currX
+}
+
+func contrastFg(c cell.Color) cell.Color {
+	lum := 0.299*float64(c.R()) + 0.587*float64(c.G()) + 0.114*float64(c.B())
+	if lum > 140 {
+		return cell.RGB(0, 0, 0)
+	}
+	return cell.RGB(255, 255, 255)
+}
+
 // Render draws the ColorPicker modal into the buffer.
 func (cp *ColorPickerModal) Render(buf *buffer.Buffer, w, h int, th ColorPickerTheme) {
 	if !cp.Open || buf == nil {
@@ -353,28 +377,149 @@ func (cp *ColorPickerModal) Render(buf *buffer.Buffer, w, h int, th ColorPickerT
 
 	// Title
 	title := fmt.Sprintf(" 🎨 Color Picker: %s ", cp.ColorLabel)
-	for i, r := range []rune(title) {
-		buf.SetRune(startX+2+i, startY, r, accentFg, themeBg, cell.AttrBold)
+	drawColorPickerText(buf, startX+2, startY, startX+modalW-2, title, accentFg, themeBg, cell.AttrBold)
+
+	// 1. Visual 2D Color Wheel (left pane)
+	radius := cp.Radius
+	if radius <= 0 {
+		radius = 6
 	}
+	wheelCenterX := startX + 13
+	wheelCenterY := startY + 8
+	for wy := startY + 2; wy <= startY+14; wy++ {
+		for wx := startX + 2; wx < startX+26; wx++ {
+			dx := float64(wx - wheelCenterX)
+			dy := float64(wy - wheelCenterY)
+			dist := math.Sqrt(dx*dx + dy*dy)
+			if dist <= float64(radius)+0.5 {
+				angle := math.Atan2(dy, dx) * 180.0 / math.Pi
+				if angle < 0 {
+					angle += 360.0
+				}
+				sat := math.Min(1.0, dist/float64(radius))
+				c := HSVToRGB(angle, sat, cp.Val)
+				buf.SetRune(wx, wy, ' ', contrastFg(c), c, cell.AttrNone)
+			}
+		}
+	}
+	// Mark selected (Hue, Sat) crosshair on wheel
+	rad := cp.Hue * math.Pi / 180.0
+	selX := wheelCenterX + int(math.Round(math.Cos(rad)*cp.Sat*float64(radius)))
+	selY := wheelCenterY + int(math.Round(math.Sin(rad)*cp.Sat*float64(radius)))
+	curRGB := HSVToRGB(cp.Hue, cp.Sat, cp.Val)
+	crossMod := cell.AttrBold
+	if cp.FocusMode == 0 {
+		crossMod |= cell.AttrReverse
+	}
+	buf.SetRune(selX, selY, '⊕', contrastFg(curRGB), curRGB, crossMod)
+
+	// 2. Right pane: Swatch Preview, RGB Sliders, Hex Input
+	panelX := startX + 28
+	panelMaxX := startX + modalW - 2
+
+	drawColorPickerText(buf, panelX, startY+2, panelMaxX, "Swatch Preview:", commentFg, themeBg, cell.AttrBold)
+	origRGB, origOK := HexToRGBColor(cp.OrigHex)
+	if !origOK {
+		origRGB = themeBg
+	}
+	for sy := startY + 3; sy <= startY+4; sy++ {
+		for sx := 0; sx < 9; sx++ {
+			buf.SetRune(panelX+sx, sy, ' ', contrastFg(curRGB), curRGB, cell.AttrNone)
+			buf.SetRune(panelX+11+sx, sy, ' ', contrastFg(origRGB), origRGB, cell.AttrNone)
+		}
+	}
+	drawColorPickerText(buf, panelX, startY+5, panelX+9, "Current", themeFg, themeBg, cell.AttrNone)
+	drawColorPickerText(buf, panelX+11, startY+5, panelMaxX, "Original", commentFg, themeBg, cell.AttrNone)
+
+	// RGB bars
+	rgbChannels := []struct {
+		label string
+		val   uint8
+		color cell.Color
+	}{
+		{"R", curRGB.R(), cell.RGB(243, 139, 168)},
+		{"G", curRGB.G(), cell.RGB(166, 227, 161)},
+		{"B", curRGB.B(), cell.RGB(137, 180, 250)},
+	}
+	for idx, ch := range rgbChannels {
+		ry := startY + 6 + idx
+		lbl := fmt.Sprintf("%s:%3d ", ch.label, ch.val)
+		barX := drawColorPickerText(buf, panelX, ry, panelMaxX, lbl, themeFg, themeBg, cell.AttrNone)
+		barLen := 10
+		filled := int(math.Round(float64(ch.val) / 255.0 * float64(barLen)))
+		for i := 0; i < barLen && barX+i < panelMaxX; i++ {
+			r := '░'
+			c := commentFg
+			if i < filled {
+				r = '█'
+				c = ch.color
+			}
+			buf.SetRune(barX+i, ry, r, c, themeBg, cell.AttrNone)
+		}
+	}
+
+	// Hex Input box (row startY+11 matches HandleMouse hexY)
+	hexLabel := "Hex Input:"
+	hexLabelFg := commentFg
+	if cp.FocusMode == 2 {
+		hexLabel = "> Hex Input:"
+		hexLabelFg = accentFg
+	}
+	drawColorPickerText(buf, panelX, startY+10, panelMaxX, hexLabel, hexLabelFg, themeBg, cell.AttrBold)
+	hexDisplay := cp.HexInput
+	if hexDisplay == "" {
+		hexDisplay = strings.TrimPrefix(cp.CurHex, "#")
+	}
+	hexBox := fmt.Sprintf("[ #%s ]", hexDisplay)
+	hexFg := themeFg
+	hexMod := cell.AttrNone
+	if cp.FocusMode == 2 {
+		hexFg = accentFg
+		hexMod = cell.AttrBold | cell.AttrUnderline
+	}
+	drawColorPickerText(buf, panelX, startY+11, panelMaxX, hexBox, hexFg, themeBg, hexMod)
+
+	hsvStr := fmt.Sprintf("H:%3.0f° S:%3.0f%% V:%3.0f%%", cp.Hue, cp.Sat*100, cp.Val*100)
+	drawColorPickerText(buf, panelX, startY+13, panelMaxX, hsvStr, commentFg, themeBg, cell.AttrNone)
+
+	// 3. Brightness (Value) Slider at startY+15 (matches HandleMouse sliderY/sliderStartX/sliderLen)
+	sliderY := startY + 15
+	sliderStartX := startX + 18
+	sliderLen := 20
+	brightLabel := "  Brightness:"
+	brightFg := themeFg
+	if cp.FocusMode == 1 {
+		brightLabel = "> Brightness:"
+		brightFg = accentFg
+	}
+	drawColorPickerText(buf, startX+2, sliderY, sliderStartX-1, brightLabel, brightFg, themeBg, cell.AttrBold)
+	handleIdx := int(math.Round(cp.Val * float64(sliderLen)))
+	for i := 0; i <= sliderLen; i++ {
+		v := float64(i) / float64(sliderLen)
+		c := HSVToRGB(cp.Hue, cp.Sat, v)
+		if i == handleIdx {
+			buf.SetRune(sliderStartX+i, sliderY, '◆', contrastFg(c), c, cell.AttrBold)
+		} else {
+			buf.SetRune(sliderStartX+i, sliderY, '█', c, themeBg, cell.AttrNone)
+		}
+	}
+	pctStr := fmt.Sprintf("%3.0f%%", cp.Val*100)
+	drawColorPickerText(buf, sliderStartX+sliderLen+2, sliderY, panelMaxX, pctStr, themeFg, themeBg, cell.AttrNone)
 
 	// Instructions
 	instY := startY + modalH - 1
 	tabModeStr := fmt.Sprintf(" %s ", cp.HintTab)
-	for i, r := range []rune(tabModeStr) {
-		buf.SetRune(startX+2+i, instY, r, commentFg, themeBg, cell.AttrNone)
-	}
+	drawColorPickerText(buf, startX+2, instY, startX+modalW-2, tabModeStr, commentFg, themeBg, cell.AttrNone)
 
 	cancelStr := fmt.Sprintf(" %s ", cp.HintCancel)
-	cancelStartX := startX + modalW - 2 - len([]rune(cancelStr))
-	for i, r := range []rune(cancelStr) {
-		buf.SetRune(cancelStartX+i, instY, r, themeFg, themeBg, cell.AttrNone)
-	}
+	cancelW := buffer.StringWidth(cancelStr)
+	cancelStartX := startX + modalW - 2 - cancelW
+	drawColorPickerText(buf, cancelStartX, instY, startX+modalW-1, cancelStr, themeFg, themeBg, cell.AttrNone)
 
 	applyStr := fmt.Sprintf(" %s ", cp.HintApply)
-	applyStartX := cancelStartX - len([]rune(applyStr)) - 1
-	for i, r := range []rune(applyStr) {
-		buf.SetRune(applyStartX+i, instY, r, accentFg, themeBg, cell.AttrBold)
-	}
+	applyW := buffer.StringWidth(applyStr)
+	applyStartX := cancelStartX - applyW - 1
+	drawColorPickerText(buf, applyStartX, instY, cancelStartX, applyStr, accentFg, themeBg, cell.AttrBold)
 }
 
 // HSVToRGB converts hue (0..360), saturation (0..1), and value (0..1) to 24-bit TrueColor.

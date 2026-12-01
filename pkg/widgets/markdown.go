@@ -222,6 +222,11 @@ func (mr *MarkdownRenderer) Render(buf *buffer.Buffer, startX, startY, width, he
 	if buf == nil || width < 4 || height < 2 {
 		return
 	}
+	if scrollY < 0 {
+		scrollY = 0
+	}
+
+	maxX := startX + width - 2
 
 	for y := 0; y < height; y++ {
 		lineIdx := scrollY + y
@@ -235,7 +240,7 @@ func (mr *MarkdownRenderer) Render(buf *buffer.Buffer, startX, startY, width, he
 			buf.SetRune(startX+x, screenY, ' ', st.Fg, st.Bg, cell.AttrNone)
 		}
 
-		if lineIdx >= len(mr.Lines) {
+		if lineIdx < 0 || lineIdx >= len(mr.Lines) {
 			continue
 		}
 
@@ -244,100 +249,54 @@ func (mr *MarkdownRenderer) Render(buf *buffer.Buffer, startX, startY, width, he
 		switch md.Kind {
 		case MdH1:
 			headerText := " " + strings.ToUpper(md.Text) + " "
-			for i, r := range headerText {
-				if i < width-2 {
-					buf.SetRune(startX+2+i, screenY, r, st.Bg, st.H1Fg, cell.AttrBold)
-				}
-			}
+			drawMdRunes(buf, startX+2, screenY, maxX, headerText, st.Bg, st.H1Fg, cell.AttrBold)
 
 		case MdH2:
 			title := "## " + md.Text
-			for i, r := range title {
-				if i < width-2 {
-					buf.SetRune(startX+2+i, screenY, r, st.H2Fg, st.Bg, cell.AttrBold)
-				}
-			}
+			drawMdRunes(buf, startX+2, screenY, maxX, title, st.H2Fg, st.Bg, cell.AttrBold)
 
 		case MdH3, MdH4:
-			prefix := "▸ "
-			for i, r := range prefix {
-				buf.SetRune(startX+1+i, screenY, r, st.H2Fg, st.Bg, cell.AttrNone)
-			}
-			for i, r := range md.Text {
-				if i+3 < width-2 {
-					buf.SetRune(startX+3+i, screenY, r, st.Fg, st.Bg, cell.AttrBold)
-				}
-			}
+			currX := drawMdRunes(buf, startX+1, screenY, maxX, "▸ ", st.H2Fg, st.Bg, cell.AttrNone)
+			drawMdRunes(buf, currX, screenY, maxX, md.Text, st.Fg, st.Bg, cell.AttrBold)
 
 		case MdBlockquote:
 			buf.SetRune(startX+1, screenY, '│', st.MutedFg, st.Bg, cell.AttrNone)
-			for i, r := range md.Text {
-				if i+3 < width-2 {
-					buf.SetRune(startX+3+i, screenY, r, st.MutedFg, st.Bg, cell.AttrItalic)
-				}
-			}
+			drawMdInline(buf, startX+3, screenY, maxX, md.Text, st.MutedFg, st.Bg, cell.AttrItalic, st)
 
 		case MdBullet:
-			bullet := "• "
-			for i, r := range bullet {
-				buf.SetRune(startX+2+i, screenY, r, st.H2Fg, st.Bg, cell.AttrNone)
-			}
-			for i, r := range md.Text {
-				if i+4 < width-2 {
-					buf.SetRune(startX+4+i, screenY, r, st.Fg, st.Bg, cell.AttrNone)
-				}
-			}
+			currX := drawMdRunes(buf, startX+2, screenY, maxX, "• ", st.H2Fg, st.Bg, cell.AttrNone)
+			drawMdInline(buf, currX, screenY, maxX, md.Text, st.Fg, st.Bg, cell.AttrNone, st)
 
 		case MdTaskUnchecked:
-			box := "○ "
-			for i, r := range box {
-				buf.SetRune(startX+2+i, screenY, r, st.MutedFg, st.Bg, cell.AttrNone)
-			}
-			for i, r := range md.Text {
-				if i+5 < width-2 {
-					buf.SetRune(startX+5+i, screenY, r, st.Fg, st.Bg, cell.AttrNone)
-				}
-			}
+			currX := drawMdRunes(buf, startX+2, screenY, maxX, "○ ", st.MutedFg, st.Bg, cell.AttrNone)
+			drawMdInline(buf, currX+1, screenY, maxX, md.Text, st.Fg, st.Bg, cell.AttrNone, st)
 
 		case MdTaskChecked:
-			box := "● "
-			for i, r := range box {
-				buf.SetRune(startX+2+i, screenY, r, st.StringFg, st.Bg, cell.AttrBold)
-			}
-			for i, r := range md.Text {
-				if i+5 < width-2 {
-					buf.SetRune(startX+5+i, screenY, r, st.Fg, st.Bg, cell.AttrNone)
-				}
-			}
+			currX := drawMdRunes(buf, startX+2, screenY, maxX, "● ", st.StringFg, st.Bg, cell.AttrBold)
+			drawMdInline(buf, currX+1, screenY, maxX, md.Text, st.Fg, st.Bg, cell.AttrNone, st)
 
 		case MdCodeFenceStart:
 			tag := fmt.Sprintf("┌──  %s  ", md.Aux)
-			for col := 0; col < width-4; col++ {
-				r := '─'
-				if col < len(tag) {
-					r = rune(tag[col])
-				}
-				buf.SetRune(startX+2+col, screenY, r, st.BorderFg, st.Bg, cell.AttrNone)
+			currX := drawMdRunes(buf, startX+2, screenY, maxX, tag, st.BorderFg, st.Bg, cell.AttrNone)
+			for x := currX; x < maxX; x++ {
+				buf.SetRune(x, screenY, '─', st.BorderFg, st.Bg, cell.AttrNone)
 			}
-			buf.SetRune(startX+width-2, screenY, '┐', st.BorderFg, st.Bg, cell.AttrNone)
+			buf.SetRune(maxX, screenY, '┐', st.BorderFg, st.Bg, cell.AttrNone)
 
 		case MdCodeLine:
 			buf.SetRune(startX+2, screenY, '│', st.BorderFg, st.Bg, cell.AttrNone)
-			for col := 0; col < width-5; col++ {
-				r := ' '
-				if col < len(md.Text) {
-					r = rune(md.Text[col])
-				}
-				buf.SetRune(startX+3+col, screenY, r, st.CodeFg, st.CodeBg, cell.AttrNone)
+			for x := startX + 3; x < maxX; x++ {
+				buf.SetRune(x, screenY, ' ', st.CodeFg, st.CodeBg, cell.AttrNone)
 			}
-			buf.SetRune(startX+width-2, screenY, '│', st.BorderFg, st.Bg, cell.AttrNone)
+			drawMdRunes(buf, startX+3, screenY, maxX, md.Text, st.CodeFg, st.CodeBg, cell.AttrNone)
+			buf.SetRune(maxX, screenY, '│', st.BorderFg, st.Bg, cell.AttrNone)
 
 		case MdCodeFenceEnd:
 			for col := 0; col < width-4; col++ {
 				buf.SetRune(startX+2+col, screenY, '─', st.BorderFg, st.Bg, cell.AttrNone)
 			}
 			buf.SetRune(startX+2, screenY, '└', st.BorderFg, st.Bg, cell.AttrNone)
-			buf.SetRune(startX+width-2, screenY, '┘', st.BorderFg, st.Bg, cell.AttrNone)
+			buf.SetRune(maxX, screenY, '┘', st.BorderFg, st.Bg, cell.AttrNone)
 
 		case MdDivider:
 			for col := 0; col < width-4; col++ {
@@ -345,23 +304,109 @@ func (mr *MarkdownRenderer) Render(buf *buffer.Buffer, startX, startY, width, he
 			}
 
 		case MdTable:
-			for i, r := range md.Text {
-				if i+2 < width-2 {
-					cColor := st.Fg
-					attr := cell.AttrNone
-					if r == '|' || r == '-' || r == ':' {
-						cColor = st.BorderFg
-					}
-					buf.SetRune(startX+2+i, screenY, r, cColor, st.Bg, attr)
+			currX := startX + 2
+			for _, r := range md.Text {
+				rw := buffer.RuneWidth(r)
+				if rw == 0 {
+					continue
 				}
+				if currX+rw > maxX {
+					break
+				}
+				cColor := st.Fg
+				if r == '|' || r == '-' || r == ':' {
+					cColor = st.BorderFg
+				}
+				buf.SetRune(currX, screenY, r, cColor, st.Bg, cell.AttrNone)
+				currX += rw
 			}
 
 		default: // MdText
-			for i, r := range md.Text {
-				if i+2 < width-2 {
-					buf.SetRune(startX+2+i, screenY, r, st.Fg, st.Bg, cell.AttrNone)
-				}
-			}
+			drawMdInline(buf, startX+2, screenY, maxX, md.Text, st.Fg, st.Bg, cell.AttrNone, st)
 		}
 	}
+}
+
+func drawMdRunes(buf *buffer.Buffer, x, y, maxX int, text string, fg, bg cell.Color, mod cell.Modifier) int {
+	currX := x
+	for _, r := range text {
+		rw := buffer.RuneWidth(r)
+		if rw == 0 {
+			continue
+		}
+		if currX+rw > maxX {
+			break
+		}
+		buf.SetRune(currX, y, r, fg, bg, mod)
+		currX += rw
+	}
+	return currX
+}
+
+func drawMdInline(buf *buffer.Buffer, x, y, maxX int, text string, fg, bg cell.Color, baseMod cell.Modifier, st MarkdownStyle) int {
+	runes := []rune(text)
+	currX := x
+	i := 0
+	for i < len(runes) && currX < maxX {
+		// Inline `code`
+		if runes[i] == '`' {
+			end := -1
+			for j := i + 1; j < len(runes); j++ {
+				if runes[j] == '`' {
+					end = j
+					break
+				}
+			}
+			if end > i+1 {
+				currX = drawMdRunes(buf, currX, y, maxX, string(runes[i+1:end]), st.CodeFg, st.CodeBg, cell.AttrNone)
+				i = end + 1
+				continue
+			}
+		}
+
+		// Inline **bold**
+		if i+1 < len(runes) && runes[i] == '*' && runes[i+1] == '*' {
+			end := -1
+			for j := i + 2; j+1 < len(runes); j++ {
+				if runes[j] == '*' && runes[j+1] == '*' {
+					end = j
+					break
+				}
+			}
+			if end > i+2 {
+				currX = drawMdRunes(buf, currX, y, maxX, string(runes[i+2:end]), fg, bg, baseMod|cell.AttrBold)
+				i = end + 2
+				continue
+			}
+		}
+
+		// Inline *italic*
+		if runes[i] == '*' {
+			end := -1
+			for j := i + 1; j < len(runes); j++ {
+				if runes[j] == '*' {
+					end = j
+					break
+				}
+			}
+			if end > i+1 {
+				currX = drawMdRunes(buf, currX, y, maxX, string(runes[i+1:end]), fg, bg, baseMod|cell.AttrItalic)
+				i = end + 1
+				continue
+			}
+		}
+
+		r := runes[i]
+		rw := buffer.RuneWidth(r)
+		i++
+		if rw == 0 {
+			continue
+		}
+		if currX+rw > maxX {
+			break
+		}
+		buf.SetRune(currX, y, r, fg, bg, baseMod)
+		currX += rw
+	}
+	return currX
 }

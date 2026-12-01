@@ -22,6 +22,7 @@ type TabItem struct {
 type Tabs struct {
 	items         []TabItem
 	activeIdx     int
+	focused       bool
 	activeStyle   style.Style
 	inactiveStyle style.Style
 	dividerStyle  style.Style
@@ -115,8 +116,26 @@ func (t *Tabs) SetInactiveStyle(st style.Style) *Tabs {
 	return t
 }
 
+// Focus gives keyboard focus to the tabs widget (implements tea.Focusable).
+func (t *Tabs) Focus() {
+	t.focused = true
+}
+
+// Blur removes keyboard focus from the tabs widget (implements tea.Focusable).
+func (t *Tabs) Blur() {
+	t.focused = false
+}
+
+// Focused returns whether the tabs widget is focused (implements tea.Focusable).
+func (t *Tabs) Focused() bool {
+	return t.focused
+}
+
 // HandleKey handles tab switching via Left/Right arrows or hotkeys.
 func (t *Tabs) HandleKey(key input.Key) bool {
+	if key.IsRelease() {
+		return false
+	}
 	switch key.Type {
 	case input.KeyLeft:
 		t.SelectPrev()
@@ -135,7 +154,7 @@ func (t *Tabs) HandleKey(key input.Key) bool {
 			return true
 		}
 	case input.KeyRune:
-		if !key.HasCtrl() && !key.HasAlt() {
+		if !key.HasCtrl() && !key.HasAlt() && !key.HasSuper() {
 			for i, item := range t.items {
 				if item.Hotkey != 0 && unicode.ToLower(item.Hotkey) == unicode.ToLower(key.Rune) {
 					t.activeIdx = i
