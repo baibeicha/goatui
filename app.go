@@ -10,6 +10,7 @@ import (
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
 	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/router"
 	"github.com/baibeicha/goatui/pkg/style"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/goatui/pkg/ui"
@@ -27,6 +28,13 @@ type AppTab struct {
 	OnKey        func(key input.Key) bool
 	OnMouse      func(msg tea.MouseMsg) bool
 	interceptTab bool
+	mounted      bool
+	initialized  bool
+	pendingInit  tea.Cmd
+}
+
+type keyConsumer interface {
+	ConsumesKey(input.Key) bool
 }
 
 // SetOnKey sets a keyboard handler for this tab.
@@ -75,21 +83,24 @@ type App struct {
 	activeTabSt      style.Style
 	inactiveTabSt    style.Style
 	footerStyle      style.Style
-	hasKittyKeyboard bool
-	kittyFlags       int
-	kittyExplicit    bool
-	kittyDisabled    bool
+	hasKittyKeyboard    bool
+	kittyFlags          int
+	kittyExplicit       bool
+	kittyDisabled       bool
+	autoScreenLifecycle bool
+	started             bool
 }
 
 // NewApp creates a new high-level App scaffold.
 func NewApp(title string) *App {
 	a := &App{
-		title:        title,
-		tabs:         make([]*AppTab, 0),
-		activeTabIdx: 0,
-		toasts:       ui.NewToastManager(5),
-		hotkeys:      make(map[rune]func()),
-		specialKeys:  make(map[input.KeyType]func()),
+		title:               title,
+		tabs:                make([]*AppTab, 0),
+		activeTabIdx:        0,
+		toasts:              ui.NewToastManager(5),
+		hotkeys:             make(map[rune]func()),
+		specialKeys:         make(map[input.KeyType]func()),
+		autoScreenLifecycle: true,
 		brandStyle: style.NewStyle().
 			Bold(true).
 			Foreground(cell.ColorHex("#000000")).
@@ -132,15 +143,105 @@ func (a *App) AddTabScreen(id, title string, s window.Screen) *App {
 	return a
 }
 
+// SetAutoScreenLifecycle configures whether App automatically runs Screen lifecycle
+// hooks (Init, OnMount, OnPause, OnResume) and forwards non-input messages to the active
+// tab screen. Defaults to true; wrappers managing screen lifecycles externally can pass false.
+func (a *App) SetAutoScreenLifecycle(enabled bool) *App {
+	a.autoScreenLifecycle = enabled
+	return a
+}
+
 // SetActiveTab sets the currently active tab by ID.
 func (a *App) SetActiveTab(id string) *App {
 	for i, tab := range a.tabs {
 		if tab.ID == id {
-			a.activeTabIdx = i
+			if !a.started {
+				a.activeTabIdx = i
+			} else if cmd := a.switchTab(i); cmd != nil {
+				tab.pendingInit = batchCmds(tab.pendingInit, cmd)
+			}
 			break
 		}
 	}
 	return a
+}
+
+func (a *App) activeTab() *AppTab {
+	if a.activeTabIdx >= 0 && a.activeTabIdx < len(a.tabs) {
+		return a.tabs[a.activeTabIdx]
+	}
+	return nil
+}
+
+func batchCmds(cmds ...tea.Cmd) tea.Cmd {
+	var nonNil []tea.Cmd
+	for _, c := range cmds {
+		if c != nil {
+			nonNil = append(nonNil, c)
+		}
+	}
+	switch len(nonNil) {
+	case 0:
+		return nil
+	case 1:
+		return nonNil[0]
+	default:
+		return tea.Batch(nonNil...)
+	}
+}
+
+func (a *App) activateTab(tab *AppTab) tea.Cmd {
+	if tab == nil || tab.Screen == nil || !a.autoScreenLifecycle {
+		return nil
+	}
+	if !tab.mounted {
+		tab.mounted = true
+		tab.Screen.OnMount(router.NewRouteContext("/"+tab.ID, nil))
+	} else {
+		tab.Screen.OnResume()
+	}
+	var cmd tea.Cmd
+	if !tab.initialized {
+		tab.initialized = true
+		cmd = tab.Screen.Init()
+	}
+	pending := tab.pendingInit
+	tab.pendingInit = nil
+	return batchCmds(cmd, pending)
+}
+
+func (a *App) ensureActiveTabMounted() tea.Cmd {
+	if !a.autoScreenLifecycle {
+		return nil
+	}
+	tab := a.activeTab()
+	if tab == nil || tab.Screen == nil {
+		return nil
+	}
+	if !tab.mounted {
+		return a.activateTab(tab)
+	}
+	if tab.pendingInit != nil {
+		pending := tab.pendingInit
+		tab.pendingInit = nil
+		return pending
+	}
+	return nil
+}
+
+func (a *App) switchTab(newIdx int) tea.Cmd {
+	if newIdx < 0 || newIdx >= len(a.tabs) || newIdx == a.activeTabIdx {
+		return nil
+	}
+	oldTab := a.activeTab()
+	if a.autoScreenLifecycle && oldTab != nil && oldTab.Screen != nil && oldTab.mounted {
+		oldTab.Screen.OnPause()
+	}
+	a.activeTabIdx = newIdx
+	if a.autoScreenLifecycle {
+		return a.activateTab(a.tabs[newIdx])
+	}
+	return nil
 }
 
 // ActiveTab returns the ID of the active tab, or empty string.
@@ -388,13 +489,18 @@ func (a *App) Quit() {
 
 // Init implements tea.Model.
 func (a *App) Init() tea.Cmd {
-	return tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
+	a.started = true
+	tickCmd := tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
 		return appTickMsg(t)
 	})
+	initCmd := a.ensureActiveTabMounted()
+	return batchCmds(tickCmd, initCmd)
 }
 
 // Update implements tea.Model.
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	a.started = true
+
 	switch msg := msg.(type) {
 	case appTickMsg:
 		a.toasts.Tick(time.Now())
@@ -435,95 +541,115 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, cmd
 	}
 
+	mountCmd := a.ensureActiveTabMounted()
+
 	// Keyboard handling
 	if km, ok := msg.(tea.KeyMsg); ok {
-		var activeTab *AppTab
-		if a.activeTabIdx >= 0 && a.activeTabIdx < len(a.tabs) {
-			activeTab = a.tabs[a.activeTabIdx]
-		}
+		activeTab := a.activeTab()
 
 		// High-level App actions (quitting, tab navigation, hotkeys, help toggle) must only trigger on KeyPress or KeyRepeat, NOT on KeyRelease
 		if km.Key.IsRelease() {
 			if activeTab != nil && activeTab.OnKey != nil && activeTab.OnKey(km.Key) {
-				return a, nil
+				return a, mountCmd
 			}
 			if activeTab != nil && activeTab.Screen != nil {
 				var cmd tea.Cmd
 				activeTab.Screen, cmd = activeTab.Screen.Update(msg)
-				return a, cmd
+				return a, batchCmds(mountCmd, cmd)
 			}
-			return a, nil
+			return a, mountCmd
 		}
 
-		// Default Ctrl+Q or Ctrl+C quit
-		if km.Key.Type == input.KeyRune && km.Key.HasCtrl() && (km.Key.Rune == 'q' || km.Key.Rune == 'c') {
+		screenConsumes := false
+		if activeTab != nil && activeTab.Screen != nil {
+			if kc, ok := activeTab.Screen.(keyConsumer); ok {
+				screenConsumes = kc.ConsumesKey(km.Key)
+			}
+		}
+
+		// Default Ctrl+Q or Ctrl+C quit (unless active tab screen consumes the key)
+		if km.Key.Type == input.KeyRune && km.Key.HasCtrl() && (km.Key.Rune == 'q' || km.Key.Rune == 'c') && !screenConsumes {
 			a.Quit()
 			return a, tea.Quit
 		}
 
+		// Let active tab.Screen handle KeyMsg first.
+		// If it opted in via ConsumesKey(key) == true, suppress global navigation/hotkeys.
+		var screenCmd tea.Cmd
+		if activeTab != nil && activeTab.Screen != nil {
+			activeTab.Screen, screenCmd = activeTab.Screen.Update(msg)
+			if screenConsumes {
+				return a, batchCmds(mountCmd, screenCmd)
+			}
+		}
+
 		// Tab cycling with Ctrl modifier: Ctrl+Tab advances, Ctrl+Shift+Tab or Ctrl+Backtab goes back
 		if (km.Key.Type == input.KeyTab || km.Key.Type == input.KeyBacktab) && km.Key.Mod.Has(input.ModCtrl) {
+			var switchCmd tea.Cmd
 			if len(a.tabs) > 0 {
 				if km.Key.Type == input.KeyBacktab || km.Key.Mod.Has(input.ModShift) {
-					a.activeTabIdx = (a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs))
 				} else {
-					a.activeTabIdx = (a.activeTabIdx + 1) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx + 1) % len(a.tabs))
 				}
 			}
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd, switchCmd)
 		}
 
 		// Direct tab navigation via Alt+1..Alt+9
 		if km.Key.Type == input.KeyRune && km.Key.Mod.Has(input.ModAlt) && km.Key.Rune >= '1' && km.Key.Rune <= '9' {
 			idx := int(km.Key.Rune - '1')
+			var switchCmd tea.Cmd
 			if idx < len(a.tabs) {
-				a.activeTabIdx = idx
+				switchCmd = a.switchTab(idx)
 			}
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd, switchCmd)
 		}
 
 		tabInterceptsTab := activeTab != nil && activeTab.interceptTab
 
 		// Plain Tab cycling: Tab advances, Shift+Tab or Backtab goes back (unless tab intercepts Tab)
 		if (km.Key.Type == input.KeyTab || km.Key.Type == input.KeyBacktab) && !tabInterceptsTab {
+			var switchCmd tea.Cmd
 			if len(a.tabs) > 0 {
 				if km.Key.Type == input.KeyBacktab || km.Key.Mod.Has(input.ModShift) {
-					a.activeTabIdx = (a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs))
 				} else {
-					a.activeTabIdx = (a.activeTabIdx + 1) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx + 1) % len(a.tabs))
 				}
 			}
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd, switchCmd)
 		}
 
 		// Active tab key handler is given opportunity to consume keys (e.g. text input, hotkeys)
 		if activeTab != nil && activeTab.OnKey != nil && activeTab.OnKey(km.Key) {
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd)
 		}
 
 		// Registered special keys
 		if fn, ok := a.specialKeys[km.Key.Type]; ok {
 			fn()
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd)
 		}
 
 		// Plain Tab cycling fallback if intercepting tab did not consume Tab
 		if km.Key.Type == input.KeyTab || km.Key.Type == input.KeyBacktab {
+			var switchCmd tea.Cmd
 			if len(a.tabs) > 0 {
 				if km.Key.Type == input.KeyBacktab || km.Key.Mod.Has(input.ModShift) {
-					a.activeTabIdx = (a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs))
 				} else {
-					a.activeTabIdx = (a.activeTabIdx + 1) % len(a.tabs)
+					switchCmd = a.switchTab((a.activeTabIdx + 1) % len(a.tabs))
 				}
 			}
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd, switchCmd)
 		}
 
 		// Registered character hotkeys
 		if km.Key.Type == input.KeyRune && !km.Key.HasCtrl() && !km.Key.HasAlt() {
 			if fn, ok := a.hotkeys[km.Key.Rune]; ok {
 				fn()
-				return a, nil
+				return a, batchCmds(mountCmd, screenCmd)
 			}
 		}
 
@@ -531,23 +657,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if km.Key.Type == input.KeyRune && !km.Key.HasCtrl() && !km.Key.HasAlt() && km.Key.Rune >= '1' && km.Key.Rune <= '9' {
 			idx := int(km.Key.Rune - '1')
 			if idx < len(a.tabs) {
-				a.activeTabIdx = idx
-				return a, nil
+				switchCmd := a.switchTab(idx)
+				return a, batchCmds(mountCmd, screenCmd, switchCmd)
 			}
 		}
 
 		// Help toggle via '?' or F1
 		if (km.Key.Type == input.KeyRune && km.Key.Rune == '?' && !km.Key.HasCtrl() && !km.Key.HasAlt()) || km.Key.Type == input.KeyF1 {
 			a.ToggleHelp()
-			return a, nil
+			return a, batchCmds(mountCmd, screenCmd)
 		}
 
-		// Tab screen fallback
-		if activeTab != nil && activeTab.Screen != nil {
-			var cmd tea.Cmd
-			activeTab.Screen, cmd = activeTab.Screen.Update(msg)
-			return a, cmd
-		}
+		return a, batchCmds(mountCmd, screenCmd)
 	}
 
 	// Mouse handling
@@ -555,32 +676,41 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if mm.Action == input.MousePress && mm.Button == input.MouseLeft {
 			for i, b := range a.tabBounds {
 				if b.Contains(mm.X, mm.Y) {
-					a.activeTabIdx = i
-					return a, nil
+					switchCmd := a.switchTab(i)
+					return a, batchCmds(mountCmd, switchCmd)
 				}
 			}
 		}
 
 		// Global mouse handler
 		if a.mouseHandler != nil && a.mouseHandler(mm) {
-			return a, nil
+			return a, mountCmd
 		}
 
 		// Delegate to active tab mouse handler or screen
-		if a.activeTabIdx >= 0 && a.activeTabIdx < len(a.tabs) {
-			tab := a.tabs[a.activeTabIdx]
+		if tab := a.activeTab(); tab != nil {
 			if tab.OnMouse != nil && tab.OnMouse(mm) {
-				return a, nil
+				return a, mountCmd
 			}
 			if tab.Screen != nil {
 				var cmd tea.Cmd
 				tab.Screen, cmd = tab.Screen.Update(msg)
-				return a, cmd
+				return a, batchCmds(mountCmd, cmd)
 			}
+		}
+		return a, mountCmd
+	}
+
+	// Forward non-Key/Mouse messages (WindowSizeMsg, PasteMsg, async results, etc.) to active screen
+	if a.autoScreenLifecycle {
+		if tab := a.activeTab(); tab != nil && tab.Screen != nil {
+			var cmd tea.Cmd
+			tab.Screen, cmd = tab.Screen.Update(msg)
+			return a, batchCmds(mountCmd, cmd)
 		}
 	}
 
-	return a, nil
+	return a, mountCmd
 }
 
 // View implements tea.Model.
@@ -649,18 +779,63 @@ func (a *App) View(f *tea.Frame) {
 		footerRect := buffer.NewRect(area.X, footerY, area.Width, 1)
 		a.footerStyle.Draw(buf, footerRect, "")
 
-		if a.statusLeft != "" {
-			buf.SetStringAligned(buffer.NewRect(area.X+1, footerY, max(0, area.Width-2), 1), a.statusLeft, buffer.AlignLeft, cell.ColorHex("#00FFAA"), cell.Color256(236), cell.AttrNone)
+		availW := max(0, area.Width-2)
+		gap := 2
+		if availW < 12 {
+			gap = 1
 		}
 
 		if a.keyHints != nil {
-			khW := area.Width / 2
-			khArea := buffer.NewRect(area.Right()-khW-1, footerY, khW, 1)
-			a.keyHints.Draw(buf, khArea)
+			khW := min(area.Width/2, availW)
+			if a.statusLeft != "" {
+				leftW := buffer.StringWidth(a.statusLeft)
+				if availW <= gap+2 {
+					khW = 0
+				} else if leftW+gap+khW > availW {
+					minLeft := min(leftW, max(1, availW/3))
+					if khW > availW-minLeft-gap {
+						khW = max(0, availW-minLeft-gap)
+					}
+				}
+				leftMaxW := availW
+				if khW > 0 {
+					leftMaxW = max(0, availW-khW-gap)
+				}
+				leftText := truncateToWidth(a.statusLeft, leftMaxW)
+				if leftText != "" {
+					buf.SetStringAligned(buffer.NewRect(area.X+1, footerY, leftMaxW, 1), leftText, buffer.AlignLeft, cell.ColorHex("#00FFAA"), cell.Color256(236), cell.AttrNone)
+				}
+			}
+			if khW > 0 {
+				khArea := buffer.NewRect(area.Right()-khW-1, footerY, khW, 1)
+				a.keyHints.Draw(buf, khArea)
+			}
 		} else if a.statusRight != "" {
-			rightW := buffer.StringWidth(a.statusRight)
-			if rightW > 0 && area.Width >= rightW+2 {
-				buf.SetStringAligned(buffer.NewRect(area.Right()-rightW-1, footerY, rightW, 1), a.statusRight, buffer.AlignRight, cell.ColorHex("#8888AA"), cell.Color256(236), cell.AttrNone)
+			rightW := min(buffer.StringWidth(a.statusRight), availW)
+			leftMaxW := availW
+			if a.statusLeft != "" && rightW > 0 {
+				leftW := buffer.StringWidth(a.statusLeft)
+				if leftW+gap+rightW > availW {
+					rightW = min(rightW, max(0, availW-min(leftW, max(1, availW/2))-gap))
+				}
+				if rightW > 0 {
+					leftMaxW = max(0, availW-rightW-gap)
+				}
+			}
+			if a.statusLeft != "" && leftMaxW > 0 {
+				leftText := truncateToWidth(a.statusLeft, leftMaxW)
+				if leftText != "" {
+					buf.SetStringAligned(buffer.NewRect(area.X+1, footerY, leftMaxW, 1), leftText, buffer.AlignLeft, cell.ColorHex("#00FFAA"), cell.Color256(236), cell.AttrNone)
+				}
+			}
+			if rightW > 0 {
+				rightText := truncateToWidth(a.statusRight, rightW)
+				buf.SetStringAligned(buffer.NewRect(area.Right()-rightW-1, footerY, rightW, 1), rightText, buffer.AlignRight, cell.ColorHex("#8888AA"), cell.Color256(236), cell.AttrNone)
+			}
+		} else if a.statusLeft != "" && availW > 0 {
+			leftText := truncateToWidth(a.statusLeft, availW)
+			if leftText != "" {
+				buf.SetStringAligned(buffer.NewRect(area.X+1, footerY, availW, 1), leftText, buffer.AlignLeft, cell.ColorHex("#00FFAA"), cell.Color256(236), cell.AttrNone)
 			}
 		}
 	}
@@ -674,7 +849,21 @@ func (a *App) View(f *tea.Frame) {
 		if tab.View != nil {
 			tab.View(f, bodyArea)
 		} else if tab.Screen != nil {
+			prevClip := buf.ClipRect()
+			var savedClip buffer.Rect
+			hasPrevClip := prevClip != nil
+			if hasPrevClip {
+				savedClip = *prevClip
+				buf.SetClip(bodyArea.Intersection(savedClip))
+			} else {
+				buf.SetClip(bodyArea)
+			}
 			tab.Screen.View(f)
+			if hasPrevClip {
+				buf.SetClip(savedClip)
+			} else {
+				buf.ResetClip()
+			}
 		}
 	}
 
@@ -715,4 +904,28 @@ func (a *App) Run(ctx ...context.Context) error {
 	a.program = tea.NewProgram(a, opts...)
 	_, err := a.program.Run(ctx...)
 	return err
+}
+
+func truncateToWidth(s string, maxW int) string {
+	if maxW <= 0 || s == "" {
+		return ""
+	}
+	if buffer.StringWidth(s) <= maxW {
+		return s
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := buffer.RuneWidth(r)
+		if w+rw > maxW-1 {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	b.WriteRune('…')
+	return b.String()
 }

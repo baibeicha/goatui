@@ -169,7 +169,9 @@ func (wm *WindowManager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if wm.router != nil {
 			handler, ctx, ok := wm.router.Match(msg.URL)
 			if ok {
+				wm.mu.Lock()
 				wm.currentRoute = msg.URL
+				wm.mu.Unlock()
 				res := handler(ctx)
 				switch v := res.(type) {
 				case Screen:
@@ -211,7 +213,9 @@ func (wm *WindowManager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if wm.router != nil {
 			handler, ctx, ok := wm.router.Match(msg.URL)
 			if ok {
+				wm.mu.Lock()
 				wm.currentRoute = msg.URL
+				wm.mu.Unlock()
 				res := handler(ctx)
 				switch v := res.(type) {
 				case Screen:
@@ -289,6 +293,9 @@ func (wm *WindowManager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		wm.syncOmnibarAddress()
 		wm.omnibar.Toggle()
 		return wm, nil
+
+	case tea.WindowSizeMsg:
+		wm.omnibar.Update(msg)
 	}
 
 	// 2. Global Hotkey: Ctrl+K to toggle Omnibar
@@ -383,8 +390,13 @@ func (wm *WindowManager) View(f *tea.Frame) {
 			modalFrame := &tea.Frame{
 				Buffer:  f.Buffer,
 				Spatial: f.Spatial,
+				Arena:   f.Arena,
 			}
 			modal.View(modalFrame)
+			f.CursorVisible = modalFrame.CursorVisible
+			f.CursorX = modalFrame.CursorX
+			f.CursorY = modalFrame.CursorY
+			f.CursorShape = modalFrame.CursorShape
 			if f.Buffer != nil {
 				f.Buffer.RenderOverlays()
 			}
@@ -458,9 +470,13 @@ func (d *defaultNotFoundScreen) Update(msg tea.Msg) (Screen, tea.Cmd) {
 
 func (wm *WindowManager) syncOmnibarAddress() {
 	active := wm.ActiveScreen()
+	wm.mu.RLock()
+	curRoute := wm.currentRoute
+	wm.mu.RUnlock()
+
 	if active == nil {
-		if wm.currentRoute != "" {
-			wm.omnibar.SetCurrentAddress(wm.currentRoute)
+		if curRoute != "" {
+			wm.omnibar.SetCurrentAddress(curRoute)
 		}
 		return
 	}
@@ -487,7 +503,7 @@ func (wm *WindowManager) syncOmnibarAddress() {
 		wm.omnibar.SetCurrentAddress(rp.Route())
 		return
 	}
-	if wm.currentRoute != "" {
-		wm.omnibar.SetCurrentAddress(wm.currentRoute)
+	if curRoute != "" {
+		wm.omnibar.SetCurrentAddress(curRoute)
 	}
 }

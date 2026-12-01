@@ -154,6 +154,42 @@ func TestSessionStore(t *testing.T) {
 	}
 }
 
+func TestParseURL_FileHashAndEncodedQueryKeys(t *testing.T) {
+	// 1. file:// URLs must preserve '#' in filenames/paths
+	path, query := ParseURL("file:///home/user/C#/notes#1.md?view%20mode=raw%20text&flag%20only")
+	if path != "file:///home/user/C#/notes#1.md" {
+		t.Fatalf("expected '#' preserved in file:// path, got %q", path)
+	}
+	if query["view mode"] != "raw text" {
+		t.Fatalf("expected unescaped query key and value, got %+v", query)
+	}
+	if query["flag only"] != "true" {
+		t.Fatalf("expected unescaped valueless query key, got %+v", query)
+	}
+
+	// 2. Non-file URLs still strip '#' URL fragments
+	path2, query2 := ParseURL("/users/42?filter%20by=name%2Brole#section-top")
+	if path2 != "/users/42" {
+		t.Fatalf("expected '/users/42', got %q", path2)
+	}
+	if query2["filter by"] != "name+role" {
+		t.Fatalf("expected query['filter by'] == 'name+role', got %+v", query2)
+	}
+
+	// 3. Router.Match preserves file:// '#' path in wildcard param
+	r := NewRouter()
+	r.Handle("file://*", func(ctx *RouteContext) any {
+		return ctx.Param("*")
+	})
+	h, ctx, ok := r.Match("file:///C:/docs/c#_guide#v2.txt")
+	if !ok {
+		t.Fatal("expected file://* to match path containing '#'")
+	}
+	if got := h(ctx); got != "C:/docs/c#_guide#v2.txt" {
+		t.Fatalf("expected wildcard param 'C:/docs/c#_guide#v2.txt', got %v", got)
+	}
+}
+
 func BenchmarkRouterMatch(b *testing.B) {
 	r := NewRouter()
 	r.Handle("/api/v1/users/:id/posts/:post_id/comments", func(ctx *RouteContext) any {

@@ -2,6 +2,9 @@ package window
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -459,5 +462,240 @@ func TestModal_MouseClicks(t *testing.T) {
 	confirm2.Update(tea.MouseMsg{Mouse: input.Mouse{Action: input.MousePress, Button: input.MouseLeft, X: cancelBtn.X + 1, Y: cancelBtn.Y}})
 	if !cancelled2 {
 		t.Fatal("ConfirmModal should trigger onCancel when clicking cancel button")
+	}
+}
+
+type cursorModal struct {
+	BaseScreen
+	sawArena bool
+}
+
+func (m *cursorModal) Bounds(area buffer.Rect) buffer.Rect {
+	return buffer.NewRect(2, 2, 20, 5)
+}
+
+func (m *cursorModal) BackdropDim() bool { return true }
+
+func (m *cursorModal) View(f *tea.Frame) {
+	m.sawArena = f.Arena != nil
+	f.ShowCursor(7, 4, 2)
+}
+
+func TestWindowManager_ModalCursorAndArenaPropagation(t *testing.T) {
+	r := router.NewRouter()
+	wm := NewWindowManager(r)
+	wm.Push(&mockScreen{name: "Base"}, router.NewRouteContext("/", r.Session()))
+
+	cm := &cursorModal{}
+	wm.Update(ShowModalMsg{Modal: cm})
+
+	buf := buffer.NewBuffer(40, 12)
+	arena := tea.NewFrameArena(16, 1024)
+	f := &tea.Frame{Buffer: buf, Arena: arena}
+	wm.View(f)
+
+	if !cm.sawArena {
+		t.Fatal("expected f.Arena to be passed into modalFrame")
+	}
+	if !f.CursorVisible || f.CursorX != 7 || f.CursorY != 4 || f.CursorShape != 2 {
+		t.Fatalf("expected modal cursor to propagate to parent frame, got visible=%v x=%d y=%d shape=%d",
+			f.CursorVisible, f.CursorX, f.CursorY, f.CursorShape)
+	}
+}
+
+func runSequenceCmd(t *testing.T, cmd tea.Cmd, wm *WindowManager) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("expected non-nil command")
+	}
+	msg := cmd()
+	rv := reflect.ValueOf(msg)
+	if rv.Type().Name() != "sequenceMsg" || rv.Kind() != reflect.Slice {
+		t.Fatalf("expected tea.Sequence (sequenceMsg), got %T", msg)
+	}
+	for i := 0; i < rv.Len(); i++ {
+		subCmd, ok := rv.Index(i).Interface().(tea.Cmd)
+		if !ok || subCmd == nil {
+			continue
+		}
+		wm.Update(subCmd())
+	}
+}
+
+func TestModal_SequenceOrderingAndWrappedBtnBounds(t *testing.T) {
+	// Verify AlertModal uses tea.Sequence so CloseModalMsg precedes follow-up ShowModal
+	r := router.NewRouter()
+	wm := NewWindowManager(r)
+	wm.Push(&mockScreen{name: "Home"}, router.NewRouteContext("/", r.Session()))
+
+	followUpModal := AlertModal("FollowUp", "Opened after close", nil)
+	firstAlert := AlertModal("First", "Dismiss me", func() tea.Cmd {
+		return ShowModal(followUpModal)
+	})
+	wm.Update(ShowModalMsg{Modal: firstAlert})
+
+	_, cmd := wm.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+	runSequenceCmd(t, cmd, wm)
+	if wm.activeModal != followUpModal {
+		t.Fatalf("expected followUpModal to remain open after AlertModal sequence, got %v", wm.activeModal)
+	}
+
+	// Verify ConfirmModal uses tea.Sequence so CloseModalMsg precedes follow-up ShowModal
+	followUpConfirm := AlertModal("Confirmed", "Done", nil)
+	confirmSeq := ConfirmModal("Seq", "Confirm?", func() tea.Cmd {
+		return ShowModal(followUpConfirm)
+	}, nil)
+	wm.Update(ShowModalMsg{Modal: confirmSeq})
+	_, cCmd := wm.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+	runSequenceCmd(t, cCmd, wm)
+	if wm.activeModal != followUpConfirm {
+		t.Fatalf("expected followUpConfirm to remain open after ConfirmModal sequence, got %v", wm.activeModal)
+	}
+
+	// Verify Bounds and View agree on btnY when message wraps and truncates
+	longMsg := strings.Repeat("word ", 40) + "\nline2\nline3\nline4\nline5\nline6"
+	alert := AlertModal("Wrapped", longMsg, nil).(*alertModalImpl)
+	smallArea := buffer.NewRect(0, 0, 50, 12)
+	alert.Bounds(smallArea)
+	boundsBtnY := alert.btnBounds.Y
+
+	buf := buffer.NewBuffer(50, 12)
+	f := &tea.Frame{Buffer: buf}
+	alert.View(f)
+	if alert.btnBounds.Y != boundsBtnY {
+		t.Fatalf("expected AlertModal btnY from Bounds (%d) to match View (%d)", boundsBtnY, alert.btnBounds.Y)
+	}
+
+	confirm := ConfirmModal("Wrapped", longMsg, nil, nil).(*confirmModalImpl)
+	confirm.Bounds(smallArea)
+	cBoundsBtnY := confirm.confirmBtnArea.Y
+	confirm.View(f)
+	if confirm.confirmBtnArea.Y != cBoundsBtnY || confirm.cancelBtnArea.Y != cBoundsBtnY {
+		t.Fatalf("expected ConfirmModal btnY from Bounds (%d) to match View (%d, %d)",
+			cBoundsBtnY, confirm.confirmBtnArea.Y, confirm.cancelBtnArea.Y)
+	}
+}
+
+func TestOmnibar_HistoryResetDynamicHeightAndTabCompletion(t *testing.T) {
+	ob := NewOmnibar()
+	for i := 0; i < 20; i++ {
+		ob.AddItem(OmniItem{Title: fmt.Sprintf("Item %02d", i), Route: fmt.Sprintf("/i/%d", i)})
+	}
+
+	// Simulate submitting a command into history
+	ob.Open()
+	ob.input.SetValue("/first")
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+
+	// Re-open Omnibar: historyIdx must be reset to -1 so KeyDown navigates items, not history
+	ob.Open()
+	if ob.historyIdx != -1 {
+		t.Fatalf("expected historyIdx=-1 after Open(), got %d", ob.historyIdx)
+	}
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	if ob.selectedIndex != 1 {
+		t.Fatalf("expected KeyDown after Open() to move selectedIndex to 1, got %d (input=%q)", ob.selectedIndex, ob.input.Value())
+	}
+
+	// KeyUp back to 0, then KeyUp again enters history at most recent entry
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyUp}})
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyUp}})
+	if ob.input.Value() != "/first" {
+		t.Fatalf("expected KeyUp at index 0 to recall '/first', got %q", ob.input.Value())
+	}
+
+	// Dynamic maxVis from terminal height (tall terminal = 40 rows => maxVis = 12)
+	ob.Open()
+	ob.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	for i := 0; i < 11; i++ {
+		ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	}
+	if ob.scrollOffset != 0 {
+		t.Fatalf("expected scrollOffset=0 at index 11 when terminal height=40 (maxVis=12), got %d", ob.scrollOffset)
+	}
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	if ob.scrollOffset != 1 {
+		t.Fatalf("expected scrollOffset=1 at index 12 when terminal height=40 (maxVis=12), got %d", ob.scrollOffset)
+	}
+
+	// Tab path completion for '..' and Windows/local temp paths
+	tmpDir := t.TempDir()
+	targetSubdir := filepath.Join(tmpDir, "alpha_dir")
+	if err := os.Mkdir(targetSubdir, 0o755); err != nil {
+		t.Fatalf("mkdir failed: %v", err)
+	}
+
+	ob.Open()
+	ob.input.SetValue("..")
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyTab}})
+	if ob.input.Value() != "../" {
+		t.Fatalf("expected '..' Tab completion to '../', got %q", ob.input.Value())
+	}
+
+	// Absolute / drive path completion (e.g. C:\...\alp -> C:/.../alpha_dir/)
+	ob.Open()
+	ob.input.SetValue(filepath.Join(tmpDir, "alp"))
+	ob.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyTab}})
+	want := filepath.ToSlash(targetSubdir) + "/"
+	if ob.input.Value() != want {
+		t.Fatalf("expected Tab completion %q, got %q", want, ob.input.Value())
+	}
+}
+
+func TestAccessDeniedScreen_SuggestedRoutesAndEsc(t *testing.T) {
+	denied := NewAccessDeniedScreen("Role admin required", "/admin")
+
+	// Neutral default: '1' should NOT navigate to hardcoded /dashboard
+	_, cmd := denied.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '1'}})
+	if cmd != nil {
+		t.Fatalf("expected no command for '1' when no suggested routes are configured, got %v", cmd())
+	}
+
+	// 'h' navigates to "/"
+	_, cmd = denied.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'h'}})
+	if cmd == nil {
+		t.Fatal("expected NavigateMsg for 'h'")
+	}
+	if nav, ok := cmd().(NavigateMsg); !ok || nav.URL != "/" {
+		t.Fatalf("expected NavigateMsg(/), got %#v", cmd())
+	}
+
+	// Esc sends PopMsg
+	_, cmd = denied.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEsc}})
+	if cmd == nil {
+		t.Fatal("expected PopMsg for Esc")
+	}
+	if _, ok := cmd().(PopMsg); !ok {
+		t.Fatalf("expected PopMsg, got %T", cmd())
+	}
+
+	// SetSuggestedRoutes enables '1'..'9'
+	denied.SetSuggestedRoutes("/home", "/help")
+	_, cmd = denied.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '2'}})
+	if cmd == nil {
+		t.Fatal("expected NavigateMsg for '2' with suggested routes")
+	}
+	if nav, ok := cmd().(NavigateMsg); !ok || nav.URL != "/help" {
+		t.Fatalf("expected NavigateMsg(/help), got %#v", cmd())
+	}
+
+	// Verify View renders Reason on inner.Y without being overwritten by title
+	buf := buffer.NewBuffer(80, 24)
+	f := &tea.Frame{Buffer: buf}
+	denied.View(f)
+	var allText strings.Builder
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 80; x++ {
+			if c := buf.Cell(x, y); c != nil && c.Rune != 0 {
+				allText.WriteRune(c.Rune)
+			}
+		}
+	}
+	rendered := allText.String()
+	if !strings.Contains(rendered, "Role admin required") {
+		t.Fatalf("expected Reason to appear cleanly in AccessDeniedScreen render")
+	}
+	if !strings.Contains(rendered, "[1] /home") || !strings.Contains(rendered, "[2] /help") {
+		t.Fatalf("expected suggested routes in AccessDeniedScreen render")
 	}
 }

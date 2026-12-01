@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
@@ -48,6 +49,7 @@ type Omnibar struct {
 	currentAddress string
 	history        []string
 	historyIdx     int
+	termHeight     int
 }
 
 // NewOmnibar creates a new Omnibar instance.
@@ -58,8 +60,9 @@ func NewOmnibar() *Omnibar {
 	ti.Focus()
 
 	return &Omnibar{
-		input:   ti,
-		visible: false,
+		input:      ti,
+		visible:    false,
+		historyIdx: -1,
 	}
 }
 
@@ -119,6 +122,7 @@ func (o *Omnibar) Open() {
 	o.input.Focus()
 	o.selectedIndex = 0
 	o.scrollOffset = 0
+	o.historyIdx = -1
 	o.filter()
 }
 
@@ -202,14 +206,10 @@ func (o *Omnibar) filter() {
 		}
 	}
 
-	// Sort by score
-	for i := 0; i < len(o.filtered); i++ {
-		for j := i + 1; j < len(o.filtered); j++ {
-			if o.filtered[j].score > o.filtered[i].score {
-				o.filtered[i], o.filtered[j] = o.filtered[j], o.filtered[i]
-			}
-		}
-	}
+	// Sort by score descending while preserving registration order on ties
+	sort.SliceStable(o.filtered, func(i, j int) bool {
+		return o.filtered[i].score > o.filtered[j].score
+	})
 
 	if o.selectedIndex >= len(o.filtered) {
 		o.selectedIndex = max(0, len(o.filtered)-1)
@@ -217,21 +217,103 @@ func (o *Omnibar) filter() {
 	o.scrollOffset = 0
 }
 
-func (o *Omnibar) calcMaxVisible(area buffer.Rect) int {
+func (o *Omnibar) maxVisibleForHeight(h int) int {
 	maxVisible := 8
-	if area.Height >= 30 {
+	if h >= 30 {
 		maxVisible = 12
-	} else if area.Height < 20 {
+	} else if h > 0 && h < 20 {
 		maxVisible = 5
 	}
-	if area.Height > 0 && maxVisible > area.Height-6 {
-		maxVisible = max(1, area.Height-6)
+	if h > 0 && maxVisible > h-6 {
+		maxVisible = max(1, h-6)
 	}
-	return min(maxVisible, len(o.filtered))
+	return maxVisible
+}
+
+func (o *Omnibar) calcMaxVisible(area buffer.Rect) int {
+	return min(o.maxVisibleForHeight(area.Height), len(o.filtered))
+}
+
+func isDriveLetterPath(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':'
+}
+
+func commonRunePrefix(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	prefix := []rune(items[0])
+	for _, m := range items[1:] {
+		mRunes := []rune(m)
+		limit := min(len(prefix), len(mRunes))
+		i := 0
+		for i < limit && prefix[i] == mRunes[i] {
+			i++
+		}
+		prefix = prefix[:i]
+		if len(prefix) == 0 {
+			break
+		}
+	}
+	return string(prefix)
+}
+
+func (o *Omnibar) completePath(val string) (string, bool) {
+	isFileURL := strings.HasPrefix(val, "file://")
+	isPath := isFileURL ||
+		strings.HasPrefix(val, "/") ||
+		strings.HasPrefix(val, "\\") ||
+		strings.HasPrefix(val, ".") ||
+		isDriveLetterPath(val)
+	if !isPath {
+		return "", false
+	}
+
+	cleanVal := val
+	if isFileURL {
+		cleanVal = strings.TrimPrefix(val, "file://")
+		// Strip leading slash on file:///C:/... Windows URLs
+		if len(cleanVal) >= 3 && cleanVal[0] == '/' && isDriveLetterPath(cleanVal[1:]) {
+			cleanVal = cleanVal[1:]
+		}
+	}
+
+	if cleanVal == "." || cleanVal == ".." {
+		res := cleanVal + "/"
+		if isFileURL {
+			return "file:///" + res, true
+		}
+		return res, true
+	}
+
+	matches, _ := filepath.Glob(filepath.FromSlash(cleanVal) + "*")
+	if len(matches) == 0 {
+		return "", false
+	}
+
+	res := commonRunePrefix(matches)
+	if fi, err := os.Stat(res); err == nil && fi.IsDir() && !strings.HasSuffix(res, "/") && !strings.HasSuffix(res, "\\") {
+		res += "/"
+	}
+	res = filepath.ToSlash(res)
+	if isFileURL {
+		if !strings.HasPrefix(res, "/") {
+			res = "/" + res
+		}
+		res = "file://" + res
+	}
+	return res, true
 }
 
 // Update handles keyboard navigation and selection inside the Omnibar.
 func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
+	if wsm, ok := msg.(tea.WindowSizeMsg); ok {
+		if wsm.Height > 0 {
+			o.termHeight = wsm.Height
+		}
+		return false, nil
+	}
+
 	if !o.visible {
 		return false, nil
 	}
@@ -245,7 +327,9 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 
 		case input.KeyUp:
 			if (o.selectedIndex == 0 || o.input.Value() == "") && len(o.history) > 0 {
-				if o.historyIdx > 0 {
+				if o.historyIdx < 0 {
+					o.historyIdx = len(o.history) - 1
+				} else if o.historyIdx > 0 {
 					o.historyIdx--
 				}
 				if o.historyIdx >= 0 && o.historyIdx < len(o.history) {
@@ -263,9 +347,10 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 			return true, nil
 
 		case input.KeyDown:
-			if o.historyIdx < len(o.history) {
+			if o.historyIdx >= 0 && o.historyIdx < len(o.history) {
 				o.historyIdx++
-				if o.historyIdx == len(o.history) {
+				if o.historyIdx >= len(o.history) {
+					o.historyIdx = -1
 					o.input.SetValue("")
 					o.filter()
 				} else {
@@ -276,7 +361,7 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 			}
 			if o.selectedIndex < len(o.filtered)-1 {
 				o.selectedIndex++
-				maxVis := 8
+				maxVis := max(1, min(o.maxVisibleForHeight(o.termHeight), len(o.filtered)))
 				if o.selectedIndex >= o.scrollOffset+maxVis {
 					o.scrollOffset = o.selectedIndex - maxVis + 1
 				}
@@ -298,37 +383,17 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 			if o.selectedIndex >= len(o.filtered) {
 				o.selectedIndex = max(0, len(o.filtered)-1)
 			}
-			maxVis := 8
+			maxVis := max(1, min(o.maxVisibleForHeight(o.termHeight), len(o.filtered)))
 			if o.selectedIndex >= o.scrollOffset+maxVis {
 				o.scrollOffset = o.selectedIndex - maxVis + 1
 			}
 			return true, nil
 
 		case input.KeyTab:
-			val := o.input.Value()
-			if strings.HasPrefix(val, "/") || strings.HasPrefix(val, "./") || strings.HasPrefix(val, "file://") {
-				// Autocomplete path
-				cleanVal := strings.TrimPrefix(val, "file://")
-				matches, _ := filepath.Glob(cleanVal + "*")
-				if len(matches) > 0 {
-					// common prefix in runes
-					prefix := []rune(matches[0])
-					for _, m := range matches[1:] {
-						mRunes := []rune(m)
-						for len(prefix) > 0 && !strings.HasPrefix(string(mRunes), string(prefix)) {
-							prefix = prefix[:len(prefix)-1]
-						}
-					}
-					res := string(prefix)
-					if fi, err := os.Stat(res); err == nil && fi.IsDir() && !strings.HasSuffix(res, "/") && !strings.HasSuffix(res, "\\") {
-						res += "/"
-					}
-					if strings.HasPrefix(val, "file://") {
-						res = "file://" + res
-					}
-					o.input.SetValue(filepath.ToSlash(res))
-					o.filter()
-				}
+			if completed, ok := o.completePath(o.input.Value()); ok {
+				o.historyIdx = -1
+				o.input.SetValue(completed)
+				o.filter()
 			}
 			return true, nil
 
@@ -338,13 +403,13 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 				if len(o.history) == 0 || o.history[len(o.history)-1] != val {
 					o.history = append(o.history, val)
 				}
-				o.historyIdx = len(o.history)
 			}
+			o.historyIdx = -1
 			o.Close()
 
 			// Check if typed directly as a local filesystem path:
 			// e.g. "C:\...", "d:/...", "./...", "../...", "\..."
-			isDrivePath := len(val) >= 2 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) && val[1] == ':'
+			isDrivePath := isDriveLetterPath(val)
 			isRelPath := strings.HasPrefix(val, ".") || strings.HasPrefix(val, "\\")
 			if isDrivePath || isRelPath {
 				cleanVal := filepath.ToSlash(val)
@@ -377,11 +442,13 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 
 		default:
 			if o.input.HandleKey(msg.Key) {
+				o.historyIdx = -1
 				o.filter()
 				return true, nil
 			}
 		}
 	case tea.PasteMsg:
+		o.historyIdx = -1
 		o.input.InsertString(msg.Text)
 		o.filter()
 		return true, nil
@@ -394,6 +461,9 @@ func (o *Omnibar) Update(msg tea.Msg) (bool, tea.Cmd) {
 func (o *Omnibar) HandleMouse(msg tea.MouseMsg, area buffer.Rect) (bool, tea.Cmd) {
 	if !o.visible {
 		return false, nil
+	}
+	if area.Height > 0 {
+		o.termHeight = area.Height
 	}
 
 	boxArea := o.Bounds(area)
@@ -477,6 +547,7 @@ func (o *Omnibar) View(f *tea.Frame) {
 	if area.IsEmpty() {
 		return
 	}
+	o.termHeight = area.Height
 
 	boxArea := o.Bounds(area)
 	maxVisible := o.calcMaxVisible(area)

@@ -62,8 +62,11 @@ func (c *RouteContext) HasQuery(key string) bool {
 
 // ParseURL decomposes a URL into path and query parameter map.
 func ParseURL(rawURL string) (string, map[string]string) {
-	if idx := strings.IndexByte(rawURL, '#'); idx != -1 {
-		rawURL = rawURL[:idx]
+	// In file:// URLs, '#' can be a valid character in local file/directory names.
+	if !strings.HasPrefix(strings.ToLower(rawURL), "file://") {
+		if idx := strings.IndexByte(rawURL, '#'); idx != -1 {
+			rawURL = rawURL[:idx]
+		}
 	}
 	parts := strings.SplitN(rawURL, "?", 2)
 	path := parts[0]
@@ -84,14 +87,18 @@ func ParseURL(rawURL string) (string, map[string]string) {
 				continue
 			}
 			kv := strings.SplitN(pair, "=", 2)
+			key := kv[0]
+			if unescapedKey, err := url.QueryUnescape(key); err == nil {
+				key = unescapedKey
+			}
 			if len(kv) == 2 {
-				if unescaped, err := url.QueryUnescape(kv[1]); err == nil {
-					queryParams[kv[0]] = unescaped
-				} else {
-					queryParams[kv[0]] = kv[1]
+				val := kv[1]
+				if unescapedVal, err := url.QueryUnescape(val); err == nil {
+					val = unescapedVal
 				}
+				queryParams[key] = val
 			} else {
-				queryParams[kv[0]] = "true"
+				queryParams[key] = "true"
 			}
 		}
 	}
