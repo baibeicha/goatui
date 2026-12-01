@@ -72,15 +72,18 @@ func (ps *ParticleSystem) Update(dt float64) {
 	ps.particles = alive
 }
 
-// Draw renders all active particles into the buffer.
+// Draw renders all active particles into the buffer clipped and offset to area.
 func (ps *ParticleSystem) Draw(buf *buffer.Buffer, area buffer.Rect) {
+	if buf == nil || area.IsEmpty() {
+		return
+	}
 	for _, p := range ps.particles {
 		if p.X < 0 || p.Y < 0 {
 			continue
 		}
 		ix, iy := int(p.X), int(p.Y)
-		if ix < ps.bounds.Width && iy < ps.bounds.Height {
-			buf.SetRune(ps.bounds.X+ix, ps.bounds.Y+iy, p.Rune, p.Color, cell.DefaultColor(), cell.AttrNone)
+		if ix < area.Width && iy < area.Height {
+			buf.SetRune(area.X+ix, area.Y+iy, p.Rune, p.Color, cell.DefaultColor(), cell.AttrNone)
 		}
 	}
 }

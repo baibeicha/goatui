@@ -175,6 +175,23 @@ func Regex(pattern string, customMsg ...string) Rule {
 	}
 }
 
+// TryRegex compiles pattern and returns a validation Rule, or an error if the pattern is invalid.
+func TryRegex(pattern, msg string) (Rule, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("Must match pattern: %s", pattern)
+	}
+	return func(val string) (bool, string) {
+		if !re.MatchString(val) {
+			return false, msg
+		}
+		return true, ""
+	}, nil
+}
+
 var emailRegex = regexp.MustCompile(`^[a-zA-Z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$`)
 
 // Email ensures the value is a valid email address.

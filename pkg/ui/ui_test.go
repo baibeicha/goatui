@@ -8,7 +8,9 @@ import (
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
 	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/style"
 	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/goatui/pkg/validation"
 	"github.com/baibeicha/goatui/pkg/widgets"
 )
 
@@ -201,6 +203,173 @@ func TestFormField(t *testing.T) {
 	handled := field.HandleMouse(tea.MouseMsg{Mouse: input.Mouse{Action: input.MousePress, Button: input.MouseLeft, X: 5, Y: 1}}, rect)
 	if !handled {
 		t.Fatal("expected HandleMouse to handle mouse press on input")
+	}
+}
+
+func TestFormFieldSetRequiredIdempotent(t *testing.T) {
+	field := NewFormField("Email", nil).
+		AddValidation(validation.Optional(validation.Email()))
+
+	field.SetRequired(true).SetRequired(true).SetRequired(true)
+	res := field.Validate()
+	if res.IsValid() {
+		t.Fatal("expected empty required field to be invalid")
+	}
+	if len(res.AllErrors()) != 1 {
+		t.Fatalf("expected exactly 1 validation error, got %d: %v", len(res.AllErrors()), res.AllErrors())
+	}
+
+	field.SetRequired(false)
+	if field.Required() {
+		t.Fatal("expected Required() to be false")
+	}
+	if !field.IsValid() {
+		t.Fatalf("expected empty field to be valid after SetRequired(false), got %q", field.ErrorMessage())
+	}
+	if res := field.Validate(); !res.IsValid() {
+		t.Fatalf("expected Validate() to pass after SetRequired(false), got %v", res.AllErrors())
+	}
+
+	// Non-required custom rule still runs
+	field.SetValue("not-an-email")
+	if res := field.Validate(); res.IsValid() {
+		t.Fatal("expected Optional(Email) rule to fail for invalid email")
+	}
+
+	// Re-enabling required works cleanly
+	field.SetValue("")
+	field.SetRequired(true)
+	if res := field.Validate(); res.IsValid() || len(res.AllErrors()) != 1 {
+		t.Fatalf("expected 1 error after re-enabling required, got %v", res.AllErrors())
+	}
+}
+
+func TestLineANSIHiddenAttr(t *testing.T) {
+	line := NewLine(
+		Styled("secret", style.NewStyle().Hidden(true)),
+		Text(" visible"),
+	)
+	ansi := line.ANSI()
+	if !strings.Contains(ansi, "\x1b[8m") {
+		t.Fatalf("expected ANSI to contain \\x1b[8m, got %q", ansi)
+	}
+	if !strings.Contains(ansi, "\x1b[28m") {
+		t.Fatalf("expected ANSI to contain \\x1b[28m, got %q", ansi)
+	}
+	if !strings.Contains(ansi, "secret") || !strings.Contains(ansi, "visible") {
+		t.Fatalf("expected ANSI to contain text, got %q", ansi)
+	}
+}
+
+func TestToastWrappingAndWideTitle(t *testing.T) {
+	// Wide-rune wrapping must never exceed maxWidth display columns
+	lines := wrapToastText("你好世界测试", 5, 2)
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 wrapped lines, got %d: %v", len(lines), lines)
+	}
+	for i, l := range lines {
+		if w := buffer.StringWidth(l); w > 5 {
+			t.Fatalf("line %d %q has width %d > 5", i, l, w)
+		}
+	}
+	if !strings.HasSuffix(lines[1], "…") {
+		t.Fatalf("expected ellipsis on truncated wide-rune line, got %q", lines[1])
+	}
+
+	// Extra whitespace without truncation must NOT falsely append ellipsis
+	noTrunc := wrapToastText("  hello   world\n\nfoo  ", 11, 2)
+	if len(noTrunc) != 2 {
+		t.Fatalf("expected 2 lines, got %d: %v", len(noTrunc), noTrunc)
+	}
+	if strings.Contains(noTrunc[1], "…") {
+		t.Fatalf("unexpected ellipsis on non-truncated text: %v", noTrunc)
+	}
+
+	// Exact truncation of long single word across maxLines must append ellipsis
+	truncWord := wrapToastText("aaaaaaaaa", 4, 2)
+	if len(truncWord) != 2 || truncWord[0] != "aaaa" || truncWord[1] != "aaa…" {
+		t.Fatalf("unexpected wrapped truncated word: %v", truncWord)
+	}
+
+	// Multi-byte UTF-8 title with short display width should still render close button [✕]
+	tm := NewToastManager(4)
+	tm.Info("✓✓✓✓", "ok") // each ✓ is 3 bytes (12 bytes) but 4 display columns
+	buf := buffer.NewBuffer(40, 10)
+	screen := buffer.NewRect(0, 0, 40, 10)
+	tm.Draw(buf, screen)
+
+	// cardRect: X = 40 - 30 - 1 = 9, Y = 1, Right = 39, closeBtnX = 36
+	c := buf.Cell(36, 1)
+	if c == nil || c.Rune != '✕' {
+		t.Fatalf("expected close button '✕' at (36, 1), got %+v", c)
+	}
+}
+
+func TestScrollView(t *testing.T) {
+	content := ViewFunc(func(buf *buffer.Buffer, area buffer.Rect) {
+		for y := 0; y < area.Height; y++ {
+			rowText := string(rune('A' + y))
+			buf.SetString(area.X, area.Y+y, rowText+"-row", cell.DefaultColor(), cell.DefaultColor(), cell.AttrNone)
+		}
+	})
+
+	sv := NewScrollView(content).SetContentHeight(10)
+	buf := buffer.NewBuffer(12, 6)
+	area := buffer.NewRect(1, 1, 10, 4)
+
+	// Top scroll (offset = 0) -> rows A, B, C, D
+	sv.Draw(buf, area)
+	if c := buf.Cell(1, 1); c == nil || c.Rune != 'A' {
+		t.Fatalf("expected 'A' at top of viewport, got %+v", c)
+	}
+	if c := buf.Cell(1, 4); c == nil || c.Rune != 'D' {
+		t.Fatalf("expected 'D' at bottom of viewport, got %+v", c)
+	}
+	// Clipping check: row outside area (y=5) should remain untouched
+	if c := buf.Cell(1, 5); c != nil && c.Rune != ' ' && c.Rune != 0 {
+		t.Fatalf("expected row below ScrollView area to be clipped, got %+v", c)
+	}
+	// Scrollbar thumb at top (x = area.Right()-1 = 10, y = 1)
+	if sb := buf.Cell(10, 1); sb == nil || sb.Rune != '█' {
+		t.Fatalf("expected scrollbar thumb '█' at (10, 1), got %+v", sb)
+	}
+
+	// Scroll down 3 rows -> offset = 3 -> rows D, E, F, G
+	sv.ScrollDown(3)
+	if sv.Offset() != 3 {
+		t.Fatalf("expected offset 3, got %d", sv.Offset())
+	}
+	sv.Draw(buf, area)
+	if c := buf.Cell(1, 1); c == nil || c.Rune != 'D' {
+		t.Fatalf("expected 'D' at viewport top after ScrollDown(3), got %+v", c)
+	}
+
+	// ScrollToBottom -> maxOffset = 10 - 4 = 6 -> rows G, H, I, J
+	sv.ScrollToBottom()
+	sv.Draw(buf, area)
+	if sv.Offset() != 6 {
+		t.Fatalf("expected offset 6 at bottom, got %d", sv.Offset())
+	}
+	if c := buf.Cell(1, 4); c == nil || c.Rune != 'J' {
+		t.Fatalf("expected 'J' at viewport bottom, got %+v", c)
+	}
+	// Scrollbar thumb should reach bottom row (x=10, y=4)
+	if sb := buf.Cell(10, 4); sb == nil || sb.Rune != '█' {
+		t.Fatalf("expected scrollbar thumb '█' at bottom (10, 4), got %+v", sb)
+	}
+
+	// PageUp / ScrollUp / ScrollToTop
+	sv.PageUp()
+	if sv.Offset() != 2 {
+		t.Fatalf("expected offset 2 after PageUp, got %d", sv.Offset())
+	}
+	sv.ScrollUp(5)
+	if sv.Offset() != 0 {
+		t.Fatalf("expected offset clamped to 0, got %d", sv.Offset())
+	}
+	sv.ScrollToBottom().ScrollToTop()
+	if sv.Offset() != 0 {
+		t.Fatalf("expected offset 0 after ScrollToTop, got %d", sv.Offset())
 	}
 }
 

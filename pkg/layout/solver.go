@@ -93,37 +93,138 @@ func SplitInto(area buffer.Rect, dir Direction, constraints []Constraint, dst []
 		}
 	}
 
-	// Pass 4: Distribute remaining space among Flex constraints
-	totalFlex := 0
+	// Pass 4: Distribute remaining space among Flex, FlexMin, and FlexBounded constraints
+	hasFlex := false
+	totalMin := 0
 	for _, c := range constraints {
-		if c.Type == TypeFlex {
-			totalFlex += c.Val
+		if isFlexType(c.Type) {
+			hasFlex = true
+			minSize, _, _, _ := flexParams(c)
+			totalMin += minSize
 		}
 	}
-	if totalFlex > 0 && remaining > 0 {
-		flexSpace := remaining
-		allocated := 0
-
-		for i, c := range constraints {
-			if c.Type == TypeFlex {
-				share := (flexSpace * c.Val) / totalFlex
-				sizes[i] += share
-				allocated += share
+	if hasFlex && remaining > 0 {
+		if totalMin >= remaining {
+			for i, c := range constraints {
+				if isFlexType(c.Type) && remaining > 0 {
+					minSize, _, _, _ := flexParams(c)
+					give := min(minSize, remaining)
+					sizes[i] += give
+					remaining -= give
+				}
 			}
-		}
-
-		// Distribute rounding remainder to first flex items
-		rem := flexSpace - allocated
-		for i := 0; i < n && rem > 0; i++ {
-			if constraints[i].Type == TypeFlex {
-				sizes[i]++
-				rem--
+		} else {
+			var stackFrozen [32]bool
+			var stackShares [32]int
+			var frozen []bool
+			var shares []int
+			if n <= 32 {
+				frozen = stackFrozen[:n]
+				shares = stackShares[:n]
+			} else {
+				frozen = make([]bool, n)
+				shares = make([]int, n)
 			}
+
+			avail := remaining
+			for {
+				totalWeight := 0
+				for i, c := range constraints {
+					if isFlexType(c.Type) && !frozen[i] {
+						_, _, w, _ := flexParams(c)
+						totalWeight += w
+					}
+				}
+				if totalWeight == 0 || avail <= 0 {
+					break
+				}
+
+				allocated := 0
+				for i, c := range constraints {
+					if isFlexType(c.Type) && !frozen[i] {
+						_, _, w, _ := flexParams(c)
+						share := (avail * w) / totalWeight
+						shares[i] = share
+						allocated += share
+					}
+				}
+
+				// Distribute rounding remainder to first unfrozen flex items
+				rem := avail - allocated
+				for i := 0; i < n && rem > 0; i++ {
+					if isFlexType(constraints[i].Type) && !frozen[i] {
+						shares[i]++
+						rem--
+					}
+				}
+
+				totalViolation := 0
+				hasMinViolation := false
+				hasMaxViolation := false
+				for i, c := range constraints {
+					if !isFlexType(c.Type) || frozen[i] {
+						continue
+					}
+					minSize, maxSize, _, hasMax := flexParams(c)
+					clamped := shares[i]
+					if clamped < minSize {
+						clamped = minSize
+						hasMinViolation = true
+					} else if hasMax && clamped > maxSize {
+						clamped = maxSize
+						hasMaxViolation = true
+					}
+					totalViolation += clamped - shares[i]
+				}
+
+				if !hasMinViolation && !hasMaxViolation {
+					for i, c := range constraints {
+						if isFlexType(c.Type) && !frozen[i] {
+							sizes[i] += shares[i]
+							avail -= shares[i]
+						}
+					}
+					break
+				}
+
+				if totalViolation == 0 {
+					for i, c := range constraints {
+						if isFlexType(c.Type) && !frozen[i] {
+							minSize, maxSize, _, hasMax := flexParams(c)
+							clamped := shares[i]
+							if clamped < minSize {
+								clamped = minSize
+							} else if hasMax && clamped > maxSize {
+								clamped = maxSize
+							}
+							sizes[i] += clamped
+							avail -= clamped
+						}
+					}
+					break
+				}
+
+				for i, c := range constraints {
+					if !isFlexType(c.Type) || frozen[i] {
+						continue
+					}
+					minSize, maxSize, _, hasMax := flexParams(c)
+					if totalViolation > 0 && shares[i] < minSize {
+						sizes[i] += minSize
+						avail -= minSize
+						frozen[i] = true
+					} else if totalViolation < 0 && hasMax && shares[i] > maxSize {
+						sizes[i] += maxSize
+						avail -= maxSize
+						frozen[i] = true
+					}
+				}
+			}
+			remaining = avail
 		}
-		remaining = 0
 	}
 
-	// Pass 4: Construct destination rectangles
+	// Pass 5: Construct destination rectangles
 	currentOffset := 0
 	for i, size := range sizes {
 		if dir == Horizontal {
@@ -145,4 +246,33 @@ func SplitInto(area buffer.Rect, dir Direction, constraints []Constraint, dst []
 	}
 
 	return dst
+}
+
+func isFlexType(t ConstraintType) bool {
+	return t == TypeFlex || t == TypeFlexMin || t == TypeFlexBounded
+}
+
+func flexParams(c Constraint) (minSize, maxSize, weight int, hasMax bool) {
+	switch c.Type {
+	case TypeFlex:
+		weight = c.Val
+		if weight <= 0 {
+			weight = 1
+		}
+		return 0, 0, weight, false
+	case TypeFlexMin:
+		weight = c.Val2
+		if weight <= 0 {
+			weight = 1
+		}
+		return c.Val, 0, weight, false
+	case TypeFlexBounded:
+		weight = c.Val3
+		if weight <= 0 {
+			weight = 1
+		}
+		return c.Val, c.Val2, weight, true
+	default:
+		return 0, 0, 0, false
+	}
 }

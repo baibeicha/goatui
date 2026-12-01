@@ -1,9 +1,12 @@
 package theme
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/baibeicha/goatui/pkg/core/cell"
+	"github.com/baibeicha/goatui/pkg/style"
 )
 
 func TestParseThemeYAML(t *testing.T) {
@@ -84,5 +87,98 @@ func TestThemeManager(t *testing.T) {
 	_, ok = tm.SetTheme("non-existent-theme-xyz")
 	if ok {
 		t.Errorf("Expected false for non-existent theme")
+	}
+}
+
+func TestResolveBorderBlockAndASCII(t *testing.T) {
+	block := resolveBorder("block")
+	if block.Name != "block" || block.Border != style.BorderBlock {
+		t.Errorf("expected block border, got %+v", block)
+	}
+
+	ascii := resolveBorder("ASCII")
+	if ascii.Name != "ascii" || ascii.Border != style.BorderASCII {
+		t.Errorf("expected ascii border, got %+v", ascii)
+	}
+}
+
+func TestParseThemeYAMLInlineComments(t *testing.T) {
+	yamlData := `
+name: "Neon" # theme display name
+
+colors: # color palette section
+  primary: #ff00aa # unquoted hex with trailing comment
+  secondary: "#00f0ff" # quoted hex with trailing comment
+  background: #112233
+  accent: '#abcdef' # single-quoted hex
+
+borders: # border config
+  style: ascii # ascii border
+`
+	th, err := ParseThemeYAML(yamlData)
+	if err != nil {
+		t.Fatalf("ParseThemeYAML failed: %v", err)
+	}
+	if th.Name != "Neon" {
+		t.Errorf("Name = %q, want %q", th.Name, "Neon")
+	}
+	if th.Colors.Primary != cell.ColorHex("#ff00aa") {
+		t.Errorf("Primary = %+v, want #ff00aa", th.Colors.Primary)
+	}
+	if th.Colors.Secondary != cell.ColorHex("#00f0ff") {
+		t.Errorf("Secondary = %+v, want #00f0ff", th.Colors.Secondary)
+	}
+	if th.Colors.Background != cell.ColorHex("#112233") {
+		t.Errorf("Background = %+v, want #112233", th.Colors.Background)
+	}
+	if th.Colors.Accent != cell.ColorHex("#abcdef") {
+		t.Errorf("Accent = %+v, want #abcdef", th.Colors.Accent)
+	}
+	if th.Borders.Name != "ascii" {
+		t.Errorf("Borders.Name = %q, want 'ascii'", th.Borders.Name)
+	}
+}
+
+func TestWatchDirectoryCancelIdempotentAndCleanup(t *testing.T) {
+	tm := NewThemeManager()
+	dir := t.TempDir()
+
+	cancel1 := tm.WatchDirectory(dir, 50*time.Millisecond, nil)
+	cancel2 := tm.WatchDirectory(dir, 50*time.Millisecond, nil)
+
+	tm.mu.RLock()
+	count := len(tm.watchers)
+	tm.mu.RUnlock()
+	if count != 2 {
+		t.Fatalf("expected 2 active watchers, got %d", count)
+	}
+
+	// Concurrent/repeated cancels must not panic
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cancel1()
+		}()
+	}
+	wg.Wait()
+	cancel1()
+
+	tm.mu.RLock()
+	count = len(tm.watchers)
+	tm.mu.RUnlock()
+	if count != 1 {
+		t.Fatalf("expected 1 watcher remaining after cancel1, got %d", count)
+	}
+
+	cancel2()
+	cancel2()
+
+	tm.mu.RLock()
+	count = len(tm.watchers)
+	tm.mu.RUnlock()
+	if count != 0 {
+		t.Fatalf("expected 0 watchers remaining after cancel2, got %d", count)
 	}
 }

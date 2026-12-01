@@ -18,6 +18,8 @@ const (
 	TypeMin
 	TypeMax
 	TypeRatio
+	TypeFlexMin
+	TypeFlexBounded
 )
 
 // Constraint represents a dimension constraint for layout subdivision.
@@ -25,6 +27,7 @@ type Constraint struct {
 	Type ConstraintType
 	Val  int
 	Val2 int
+	Val3 int
 }
 
 // Fixed allocates an exact number of cells.
@@ -79,4 +82,26 @@ func Ratio(num, den int) Constraint {
 		num = 0
 	}
 	return Constraint{Type: TypeRatio, Val: num, Val2: den}
+}
+
+// FlexMin participates in flex distribution with weight 1 while guaranteeing at least minSize cells when space permits.
+func FlexMin(minSize int) Constraint {
+	if minSize < 0 {
+		minSize = 0
+	}
+	return Constraint{Type: TypeFlexMin, Val: minSize, Val2: 1}
+}
+
+// FlexBounded participates in flex distribution with the given weight while clamping to [minSize, maxSize].
+func FlexBounded(minSize, maxSize, flex int) Constraint {
+	if minSize < 0 {
+		minSize = 0
+	}
+	if maxSize < minSize {
+		maxSize = minSize
+	}
+	if flex <= 0 {
+		flex = 1
+	}
+	return Constraint{Type: TypeFlexBounded, Val: minSize, Val2: maxSize, Val3: flex}
 }

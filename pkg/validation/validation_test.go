@@ -237,3 +237,35 @@ func TestValidation_Optional(t *testing.T) {
 		t.Error("expected Optional(Email) to fail for invalid email")
 	}
 }
+
+func TestValidation_TryRegex(t *testing.T) {
+	// Invalid regex returns error instead of panicking
+	rule, err := TryRegex(`[unclosed`, "bad pattern")
+	if err == nil {
+		t.Fatal("expected error for invalid regex pattern")
+	}
+	if rule != nil {
+		t.Fatal("expected nil rule when TryRegex fails")
+	}
+
+	// Valid regex with custom message
+	rule, err = TryRegex(`^\d{4}$`, "Must be 4 digits")
+	if err != nil {
+		t.Fatalf("unexpected error for valid regex: %v", err)
+	}
+	if ok, msg := rule("1234"); !ok || msg != "" {
+		t.Errorf("expected '1234' to pass, got ok=%v msg=%q", ok, msg)
+	}
+	if ok, msg := rule("12a4"); ok || msg != "Must be 4 digits" {
+		t.Errorf("expected '12a4' to fail with custom message, got ok=%v msg=%q", ok, msg)
+	}
+
+	// Valid regex with empty message falls back to default message
+	ruleDefault, err := TryRegex(`^[a-z]+$`, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok, msg := ruleDefault("ABC"); ok || msg == "" {
+		t.Errorf("expected failure with default message, got ok=%v msg=%q", ok, msg)
+	}
+}

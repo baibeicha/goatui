@@ -318,13 +318,14 @@ func NewButton(id, label string, onClick func()) *ButtonView {
 
 // FormField combines a label, an interactive TextInput, required indicator, and validation error/helper display.
 type FormField struct {
-	label       string
-	input       *widgets.TextInput
-	required    bool
-	helperText  string
-	labelStyle  style.Style
-	helperStyle style.Style
-	errorStyle  style.Style
+	label                  string
+	input                  *widgets.TextInput
+	required               bool
+	requiredRuleRegistered bool
+	helperText             string
+	labelStyle             style.Style
+	helperStyle            style.Style
+	errorStyle             style.Style
 }
 
 // NewFormField creates a declarative form field wrapping a TextInput.
@@ -342,11 +343,25 @@ func NewFormField(label string, input *widgets.TextInput) *FormField {
 }
 
 // SetRequired marks the field as required and visually appends an asterisk.
-// If req is true, also registers a validation.Required rule on the underlying input.
+// It is idempotent: repeated true calls do not append duplicate required rules,
+// and false disables the required validation check on the underlying input.
 func (ff *FormField) SetRequired(req bool) *FormField {
+	prev := ff.required
 	ff.required = req
-	if req && ff.input != nil {
-		ff.input.AddValidation(validation.Required())
+	if ff.input == nil {
+		return ff
+	}
+	if req && !ff.requiredRuleRegistered {
+		reqRule := validation.Required()
+		ff.input.AddValidation(func(val string) (bool, string) {
+			if !ff.required {
+				return true, ""
+			}
+			return reqRule(val)
+		})
+		ff.requiredRuleRegistered = true
+	} else if prev != req && ff.requiredRuleRegistered {
+		ff.input.Validate()
 	}
 	return ff
 }

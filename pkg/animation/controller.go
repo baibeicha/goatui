@@ -250,13 +250,13 @@ func (c *AnimationController) Advance(dt time.Duration) float64 {
 			c.elapsed -= dur
 
 		case LoopPingPong:
-			c.reverse = !c.reverse
 			if hasMax {
 				c.elapsed = dur
 				c.status = StatusCompleted
 				completedNow = true
 				goto calculation
 			}
+			c.reverse = !c.reverse
 			c.elapsed -= dur
 		}
 	}

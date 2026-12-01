@@ -76,8 +76,14 @@ func (s *SpringSimulation) SetTarget(target float64) {
 
 // Update advances the simulation by dt seconds using sub-stepped Euler-Cromer integration.
 func (s *SpringSimulation) Update(dt float64) (float64, bool) {
-	if s.Settled {
-		return s.Current, true
+	if s.Settled || dt <= 0 {
+		return s.Current, s.Settled
+	}
+
+	// Cap max dt step so frame stalls don't destabilize spring physics
+	const maxDt = 0.05
+	if dt > maxDt {
+		dt = maxDt
 	}
 
 	// Sub-step for numerical stability at large dt

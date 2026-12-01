@@ -128,3 +128,68 @@ func BenchmarkSplitIntoZeroAlloc(b *testing.B) {
 		_ = SplitInto(area, Vertical, constraints, dst)
 	}
 }
+
+func TestSplitFlexMin(t *testing.T) {
+	// Plenty of space: FlexMin(10) acts like Flex(1) -> 50 / 50
+	rects := SplitHorizontal(buffer.NewRect(0, 0, 100, 10), FlexMin(10), Flex(1))
+	if rects[0].Width != 50 || rects[1].Width != 50 {
+		t.Fatalf("expected 50/50 when above min, got %d/%d", rects[0].Width, rects[1].Width)
+	}
+
+	// Tight space: FlexMin(20) gets its minimum 20, Flex(1) gets remaining 10
+	rects = SplitHorizontal(buffer.NewRect(0, 0, 30, 10), FlexMin(20), Flex(1))
+	if rects[0].Width != 20 || rects[1].Width != 10 {
+		t.Fatalf("expected 20/10 when constrained by min, got %d/%d", rects[0].Width, rects[1].Width)
+	}
+
+	// Over-constrained space: totalMin > remaining -> capped to available space
+	rects = SplitHorizontal(buffer.NewRect(0, 0, 25, 10), FlexMin(20), FlexMin(20))
+	if rects[0].Width != 20 || rects[1].Width != 5 {
+		t.Fatalf("expected 20/5 when totalMin > space, got %d/%d", rects[0].Width, rects[1].Width)
+	}
+}
+
+func TestSplitFlexBounded(t *testing.T) {
+	// Max cap applies: FlexBounded(10, 30, 1) hits max 30, Flex(1) gets 70
+	rects := SplitHorizontal(buffer.NewRect(0, 0, 100, 10), FlexBounded(10, 30, 1), Flex(1))
+	if rects[0].Width != 30 || rects[1].Width != 70 {
+		t.Fatalf("expected 30/70 when capped by max, got %d/%d", rects[0].Width, rects[1].Width)
+	}
+
+	// Min floor applies: FlexBounded(40, 80, 1) vs Flex(3) in 100 -> 25 < 40, clamped to 40, Flex(3) gets 60
+	rects = SplitHorizontal(buffer.NewRect(0, 0, 100, 10), FlexBounded(40, 80, 1), Flex(3))
+	if rects[0].Width != 40 || rects[1].Width != 60 {
+		t.Fatalf("expected 40/60 when floored by min, got %d/%d", rects[0].Width, rects[1].Width)
+	}
+
+	// Simultaneous min and max violations across 3 items:
+	// 100 split by weights 1:2:3 -> (16, 33, 50)
+	// Item 0 [30, 80] needs min 30, Item 1 [0, 35], Item 2 [0, 42] capped at 42
+	// Resulting distribution must satisfy all bounds: (30, 28, 42)
+	rects = SplitHorizontal(
+		buffer.NewRect(0, 0, 100, 10),
+		FlexBounded(30, 80, 1),
+		FlexBounded(0, 35, 2),
+		FlexBounded(0, 42, 3),
+	)
+	if rects[0].Width != 30 || rects[1].Width != 28 || rects[2].Width != 42 {
+		t.Fatalf("expected 30/28/42, got %d/%d/%d", rects[0].Width, rects[1].Width, rects[2].Width)
+	}
+}
+
+func BenchmarkSplitIntoFlexBoundedZeroAlloc(b *testing.B) {
+	area := buffer.NewRect(0, 0, 120, 40)
+	constraints := []Constraint{
+		Fixed(10),
+		FlexBounded(20, 40, 1),
+		FlexMin(15),
+		Flex(2),
+	}
+	dst := make([]buffer.Rect, len(constraints))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = SplitInto(area, Horizontal, constraints, dst)
+	}
+}

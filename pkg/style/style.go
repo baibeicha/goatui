@@ -43,6 +43,7 @@ type Style struct {
 	marginLeft  int
 	alignH      AlignHorizontal
 	alignV      AlignVertical
+	wordWrap    bool
 }
 
 // NewStyle creates a default empty style.
@@ -125,6 +126,22 @@ func (s Style) Strikethrough(v bool) Style {
 	} else {
 		s.modifier.Remove(cell.AttrStrikethrough)
 	}
+	return s
+}
+
+// Hidden toggles the hidden text attribute.
+func (s Style) Hidden(v bool) Style {
+	if v {
+		s.modifier.Add(cell.AttrHidden)
+	} else {
+		s.modifier.Remove(cell.AttrHidden)
+	}
+	return s
+}
+
+// WordWrap toggles automatic word-wrapping for multi-line text rendering in Draw.
+func (s Style) WordWrap(v bool) Style {
+	s.wordWrap = v
 	return s
 }
 
@@ -289,7 +306,31 @@ func (s Style) Draw(buf *buffer.Buffer, area buffer.Rect, text string) {
 		return
 	}
 
-	// 5. Render Text lines with zero-alloc string slicing
+	// 5. Render Text lines
+	if s.wordWrap {
+		lines := wrapStyleText(text, pArea.Width)
+		startY := pArea.Y
+		switch s.alignV {
+		case AlignMiddle:
+			startY += max(0, (pArea.Height-len(lines))/2)
+		case AlignBottom:
+			startY += max(0, pArea.Height-len(lines))
+		}
+		for i, line := range lines {
+			currY := startY + i
+			if currY >= pArea.Bottom() {
+				break
+			}
+			if currY < pArea.Y {
+				continue
+			}
+			lineArea := buffer.NewRect(pArea.X, currY, pArea.Width, 1)
+			buf.SetStringAligned(lineArea, line, s.alignH, s.fg, s.bg, s.modifier)
+		}
+		return
+	}
+
+	// Fast path: zero-alloc string slicing
 	totalLines := 1
 	for i := 0; i < len(text); i++ {
 		if text[i] == '\n' {
@@ -396,4 +437,73 @@ func setBoxCell(buf *buffer.Buffer, x, y int, r rune, fg, bg cell.Color) {
 		Bg:       bg.Value,
 		Modifier: cell.AttrNone,
 	})
+}
+
+func wrapStyleText(text string, maxWidth int) []string {
+	if maxWidth <= 0 {
+		return nil
+	}
+	var result []string
+	start := 0
+	for start <= len(text) {
+		end := strings.IndexByte(text[start:], '\n')
+		var rawLine string
+		if end == -1 {
+			rawLine = text[start:]
+			start = len(text) + 1
+		} else {
+			rawLine = text[start : start+end]
+			start += end + 1
+		}
+
+		if rawLine == "" {
+			result = append(result, "")
+			continue
+		}
+
+		words := strings.Fields(rawLine)
+		if len(words) == 0 {
+			result = append(result, "")
+			continue
+		}
+
+		var cur strings.Builder
+		curW := 0
+		for _, w := range words {
+			wWidth := buffer.StringWidth(w)
+			if curW > 0 {
+				if curW+1+wWidth <= maxWidth {
+					cur.WriteByte(' ')
+					cur.WriteString(w)
+					curW += 1 + wWidth
+					continue
+				}
+				result = append(result, cur.String())
+				cur.Reset()
+				curW = 0
+			}
+			if wWidth <= maxWidth {
+				cur.WriteString(w)
+				curW = wWidth
+			} else {
+				for _, r := range w {
+					rw := buffer.RuneWidth(r)
+					if rw > maxWidth {
+						continue
+					}
+					if curW+rw > maxWidth && curW > 0 {
+						result = append(result, cur.String())
+						cur.Reset()
+						curW = 0
+					}
+					cur.WriteRune(r)
+					curW += rw
+				}
+			}
+		}
+		if curW > 0 {
+			result = append(result, cur.String())
+		}
+	}
+	return result
 }

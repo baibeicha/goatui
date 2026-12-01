@@ -117,3 +117,49 @@ func BenchmarkStyleDraw(b *testing.B) {
 		st.Draw(buf, rect, "Performance Engine")
 	}
 }
+
+func TestStyleWordWrap(t *testing.T) {
+	buf := buffer.NewBuffer(12, 6)
+	st := NewStyle().WordWrap(true)
+	st.Draw(buf, buffer.NewRect(0, 0, 10, 4), "hello world again")
+
+	readRow := func(y, w int) string {
+		out := make([]rune, 0, w)
+		for x := 0; x < w; x++ {
+			c := buf.Cell(x, y)
+			if c == nil || c.Rune == 0 {
+				out = append(out, ' ')
+			} else {
+				out = append(out, c.Rune)
+			}
+		}
+		return string(out)
+	}
+
+	if got := readRow(0, 5); got != "hello" {
+		t.Fatalf("row 0 = %q, want %q", got, "hello")
+	}
+	if got := readRow(1, 5); got != "world" {
+		t.Fatalf("row 1 = %q, want %q", got, "world")
+	}
+	if got := readRow(2, 5); got != "again" {
+		t.Fatalf("row 2 = %q, want %q", got, "again")
+	}
+
+	// Long word wrapping with explicit newline and vertical alignment
+	buf2 := buffer.NewBuffer(6, 5)
+	st2 := NewStyle().WordWrap(true).AlignBottom()
+	st2.Draw(buf2, buffer.NewRect(0, 0, 4, 4), "abcdefgh")
+	if c := buf2.Cell(0, 2); c == nil || c.Rune != 'a' {
+		t.Fatalf("expected 'a' at (0, 2) for bottom-aligned wrapped text, got %+v", c)
+	}
+	if c := buf2.Cell(0, 3); c == nil || c.Rune != 'e' {
+		t.Fatalf("expected 'e' at (0, 3) for bottom-aligned wrapped text, got %+v", c)
+	}
+
+	// Hidden modifier helper
+	stHidden := NewStyle().Hidden(true)
+	if !stHidden.GetModifier().Has(cell.AttrHidden) {
+		t.Fatalf("expected AttrHidden to be set")
+	}
+}

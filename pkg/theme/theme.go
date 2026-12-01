@@ -213,6 +213,18 @@ func resolveBorder(name string) BorderConfig {
 			Border:      style.BorderDouble,
 			TableBorder: widgets.TableBorderNormal,
 		}
+	case "block":
+		return BorderConfig{
+			Name:        "block",
+			Border:      style.BorderBlock,
+			TableBorder: widgets.TableBorderNormal,
+		}
+	case "ascii":
+		return BorderConfig{
+			Name:        "ascii",
+			Border:      style.BorderASCII,
+			TableBorder: widgets.TableBorderNormal,
+		}
 	case "clean":
 		return BorderConfig{
 			Name:        "clean",
@@ -241,8 +253,8 @@ func ParseThemeYAML(content string) (Theme, error) {
 	currentSection := ""
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := stripYAMLComment(scanner.Text())
+		if line == "" {
 			continue
 		}
 
@@ -298,4 +310,86 @@ func ParseThemeYAML(content string) (Theme, error) {
 	}
 
 	return t, scanner.Err()
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func stripYAMLComment(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return ""
+	}
+
+	inSingle := false
+	inDouble := false
+	colonIdx := -1
+
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if ch == '\\' && inDouble && i+1 < len(line) {
+			i++
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if ch == '#' && !inSingle && !inDouble {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return strings.TrimSpace(line[:i])
+			}
+		} else if ch == ':' && !inSingle && !inDouble {
+			colonIdx = i
+			break
+		}
+	}
+
+	if colonIdx == -1 {
+		return line
+	}
+
+	keyPart := line[:colonIdx+1]
+	valPart := strings.TrimSpace(line[colonIdx+1:])
+	if valPart == "" {
+		return strings.TrimSpace(keyPart)
+	}
+
+	if valPart[0] == '"' || valPart[0] == '\'' {
+		quote := valPart[0]
+		for i := 1; i < len(valPart); i++ {
+			if quote == '"' && valPart[i] == '\\' && i+1 < len(valPart) {
+				i++
+				continue
+			}
+			if valPart[i] == quote {
+				return strings.TrimSpace(keyPart + " " + valPart[:i+1])
+			}
+		}
+		return strings.TrimSpace(keyPart + " " + valPart)
+	}
+
+	startScan := 0
+	if valPart[0] == '#' {
+		if len(valPart) > 1 && isHexDigit(valPart[1]) {
+			startScan = 1
+			for startScan < len(valPart) && valPart[startScan] != ' ' && valPart[startScan] != '\t' {
+				startScan++
+			}
+		} else {
+			return strings.TrimSpace(keyPart)
+		}
+	}
+
+	for i := startScan; i < len(valPart); i++ {
+		if valPart[i] == '#' && (i == 0 || valPart[i-1] == ' ' || valPart[i-1] == '\t') {
+			valPart = strings.TrimSpace(valPart[:i])
+			break
+		}
+	}
+	if valPart == "" {
+		return strings.TrimSpace(keyPart)
+	}
+	return strings.TrimSpace(keyPart + " " + valPart)
 }

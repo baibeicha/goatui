@@ -188,6 +188,9 @@ func (l Line) ANSI() string {
 		if mod.Has(cell.AttrReverse) {
 			codes = append(codes, "7")
 		}
+		if mod.Has(cell.AttrHidden) {
+			codes = append(codes, "8")
+		}
 		if mod.Has(cell.AttrStrikethrough) {
 			codes = append(codes, "9")
 		}
@@ -231,6 +234,9 @@ func (l Line) ANSI() string {
 		}
 		sb.WriteString(span.Text)
 		if len(codes) > 0 {
+			if mod.Has(cell.AttrHidden) {
+				sb.WriteString("\x1b[28m")
+			}
 			sb.WriteString("\x1b[0m")
 		}
 	}

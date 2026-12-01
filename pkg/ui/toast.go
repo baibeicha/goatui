@@ -177,52 +177,90 @@ func wrapToastText(msg string, maxWidth, maxLines int) []string {
 
 	var lines []string
 	var curLine strings.Builder
+	curW := 0
+	truncated := false
 
-	for _, w := range words {
+	for wi, w := range words {
 		wordLen := buffer.StringWidth(w)
-		if curLine.Len() == 0 {
-			if wordLen <= maxWidth {
-				curLine.WriteString(w)
-			} else {
-				runes := []rune(w)
-				for len(runes) > 0 {
-					take := min(len(runes), maxWidth)
-					lines = append(lines, string(runes[:take]))
-					runes = runes[take:]
-					if len(lines) >= maxLines {
-						break
-					}
-				}
-				if len(lines) >= maxLines {
-					break
-				}
-			}
-		} else {
-			if buffer.StringWidth(curLine.String())+1+wordLen <= maxWidth {
+		if curW > 0 {
+			if curW+1+wordLen <= maxWidth {
 				curLine.WriteByte(' ')
 				curLine.WriteString(w)
-			} else {
-				lines = append(lines, curLine.String())
-				curLine.Reset()
-				if len(lines) >= maxLines {
-					break
+				curW += 1 + wordLen
+				continue
+			}
+			lines = append(lines, curLine.String())
+			curLine.Reset()
+			curW = 0
+			if len(lines) >= maxLines {
+				truncated = true
+				break
+			}
+		}
+
+		if wordLen <= maxWidth {
+			curLine.WriteString(w)
+			curW = wordLen
+		} else {
+			runes := []rune(w)
+			idx := 0
+			for idx < len(runes) {
+				var chunk strings.Builder
+				chunkW := 0
+				for idx < len(runes) {
+					rw := buffer.RuneWidth(runes[idx])
+					if rw > maxWidth {
+						truncated = true
+						idx++
+						continue
+					}
+					if chunkW+rw > maxWidth {
+						break
+					}
+					chunk.WriteRune(runes[idx])
+					chunkW += rw
+					idx++
 				}
-				curLine.WriteString(w)
+				if chunkW == 0 {
+					continue
+				}
+				if idx < len(runes) {
+					lines = append(lines, chunk.String())
+					if len(lines) >= maxLines {
+						truncated = true
+						break
+					}
+				} else {
+					curLine.WriteString(chunk.String())
+					curW = chunkW
+				}
+			}
+			if truncated && len(lines) >= maxLines {
+				break
+			}
+			if len(lines) >= maxLines && wi < len(words)-1 {
+				truncated = true
+				break
 			}
 		}
 	}
-	if curLine.Len() > 0 && len(lines) < maxLines {
-		lines = append(lines, curLine.String())
+
+	if curW > 0 {
+		if len(lines) < maxLines {
+			lines = append(lines, curLine.String())
+		} else {
+			truncated = true
+		}
 	}
 
-	if len(lines) == maxLines && buffer.StringWidth(msg) > buffer.StringWidth(strings.Join(lines, " ")) {
-		last := lines[maxLines-1]
+	if truncated && len(lines) > 0 {
+		last := lines[len(lines)-1]
 		runes := []rune(last)
 		ellW := buffer.StringWidth("…")
 		for len(runes) > 0 && buffer.StringWidth(string(runes))+ellW > maxWidth {
 			runes = runes[:len(runes)-1]
 		}
-		lines[maxLines-1] = string(runes) + "…"
+		lines[len(lines)-1] = string(runes) + "…"
 	}
 
 	return lines
@@ -279,7 +317,7 @@ func (tm *ToastManager) Draw(buf *buffer.Buffer, screen buffer.Rect) {
 
 		// Draw close button [✕] in top-right of card
 		closeBtnX := cardRect.Right() - 3
-		if closeBtnX > cardRect.X+len(titleText) {
+		if closeBtnX > cardRect.X+buffer.StringWidth(titleText) {
 			buf.SetRune(closeBtnX, cardRect.Y, '✕', cell.ColorHex("#FF5555"), cardBg, cell.AttrBold)
 		}
 

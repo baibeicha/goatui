@@ -217,8 +217,19 @@ func (tm *ThemeManager) WatchDirectory(dir string, interval time.Duration, onCha
 		}
 	}()
 
+	var stopOnce sync.Once
 	return func() {
-		close(stopChan)
+		stopOnce.Do(func() {
+			close(stopChan)
+			tm.mu.Lock()
+			for i, ch := range tm.watchers {
+				if ch == stopChan {
+					tm.watchers = append(tm.watchers[:i], tm.watchers[i+1:]...)
+					break
+				}
+			}
+			tm.mu.Unlock()
+		})
 	}
 }
 

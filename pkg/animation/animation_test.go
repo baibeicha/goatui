@@ -201,3 +201,96 @@ func TestConcurrentController(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAnimationPingPongMaxLoops(t *testing.T) {
+	dur := 100 * time.Millisecond
+
+	// maxLoops = 1: forward 0 -> 1, completes at 1.0
+	c1 := NewController(dur, Linear).SetMode(LoopPingPong).SetMaxLoops(1)
+	c1.Play()
+	v := c1.Advance(100 * time.Millisecond)
+	if !c1.IsCompleted() {
+		t.Fatalf("expected StatusCompleted for maxLoops=1, got %v", c1.Status())
+	}
+	if math.Abs(v-1.0) > 1e-6 {
+		t.Fatalf("expected endpoint value 1.0 for maxLoops=1, got %f", v)
+	}
+
+	// maxLoops = 2: forward 0 -> 1, backward 1 -> 0, completes at 0.0
+	c2 := NewController(dur, Linear).SetMode(LoopPingPong).SetMaxLoops(2)
+	c2.Play()
+	v = c2.Advance(200 * time.Millisecond)
+	if !c2.IsCompleted() {
+		t.Fatalf("expected StatusCompleted for maxLoops=2, got %v", c2.Status())
+	}
+	if math.Abs(v-0.0) > 1e-6 {
+		t.Fatalf("expected endpoint value 0.0 for maxLoops=2, got %f", v)
+	}
+
+	// maxLoops = 3: completes at 1.0
+	c3 := NewController(dur, Linear).SetMode(LoopPingPong).SetMaxLoops(3)
+	completedCount := 0
+	c3.SetOnComplete(func() { completedCount++ })
+	c3.Play()
+	_ = c3.Advance(150 * time.Millisecond)
+	if c3.IsCompleted() {
+		t.Fatalf("did not expect completion after 1.5 cycles")
+	}
+	v = c3.Advance(200 * time.Millisecond)
+	if !c3.IsCompleted() || completedCount != 1 {
+		t.Fatalf("expected completion at 3 loops (completedCount=%d, status=%v)", completedCount, c3.Status())
+	}
+	if math.Abs(v-1.0) > 1e-6 {
+		t.Fatalf("expected endpoint value 1.0 for maxLoops=3, got %f", v)
+	}
+}
+
+func TestParticleSystemDrawArea(t *testing.T) {
+	ps := NewParticleSystem(buffer.NewRect(0, 0, 5, 5), 0)
+	runes := []rune{'*'}
+	colors := []cell.Color{cell.ColorHex("#FFFFFF")}
+	// Particle inside area (2, 1), particle outside area width (12, 1), negative (-1, 1)
+	ps.Emit(1, 2.0, 1.0, 0, 0, 0, 0, 1.0, 1.0, runes, colors)
+	ps.Emit(1, 12.0, 1.0, 0, 0, 0, 0, 1.0, 1.0, runes, colors)
+	ps.Emit(1, -1.0, 1.0, 0, 0, 0, 0, 1.0, 1.0, runes, colors)
+
+	buf := buffer.NewBuffer(30, 15)
+	area := buffer.NewRect(10, 5, 8, 4)
+	ps.Draw(buf, area)
+
+	// Offset to area (10+2, 5+1) = (12, 6)
+	if c := buf.Cell(12, 6); c == nil || c.Rune != '*' {
+		t.Fatalf("expected '*' at (12, 6), got %+v", c)
+	}
+	// Clipped at area width (10+12 = 22 is outside area [10, 18))
+	if c := buf.Cell(22, 6); c != nil && c.Rune == '*' {
+		t.Fatalf("expected particle outside area to be clipped at (22, 6)")
+	}
+	// Should NOT draw at ps.bounds origin (2, 1)
+	if c := buf.Cell(2, 1); c != nil && c.Rune == '*' {
+		t.Fatalf("expected particle not to draw at ps.bounds origin (2, 1)")
+	}
+}
+
+func TestSpringSimulationFrameStallCap(t *testing.T) {
+	spring := NewSpringSimulation(0.0, 100.0, BouncySpring())
+
+	// Negative or zero dt should be a no-op
+	pos, settled := spring.Update(0)
+	if pos != 0 || settled {
+		t.Fatalf("expected no-op for dt=0, got pos=%f settled=%v", pos, settled)
+	}
+
+	// Simulate a huge 10-second frame stall; dt should be capped <= 0.05s
+	pos, _ = spring.Update(10.0)
+	if math.IsNaN(pos) || math.IsInf(pos, 0) || pos > 200.0 || pos < -50.0 {
+		t.Fatalf("spring destabilized on large dt stall: pos=%f", pos)
+	}
+
+	// Compare with an explicit 0.05s step on an identical spring
+	ref := NewSpringSimulation(0.0, 100.0, BouncySpring())
+	refPos, _ := ref.Update(0.05)
+	if math.Abs(pos-refPos) > 1e-9 {
+		t.Fatalf("expected capped dt=10.0 to match dt=0.05 (%f vs %f)", pos, refPos)
+	}
+}
