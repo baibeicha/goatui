@@ -1,66 +1,74 @@
-﻿# GoatUI 🐐
+# GoatUI
 
-A high-performance, modern, Elm-inspired Terminal User Interface (TUI) framework for Go.
+[Русский](README.ru.md)
+
+An Elm-inspired Terminal User Interface (TUI) framework for Go.
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/baibeicha/goatui)](https://goreportcard.com/report/github.com/baibeicha/goatui)
 [![Go Reference](https://pkg.go.dev/badge/github.com/baibeicha/goatui.svg)](https://pkg.go.dev/github.com/baibeicha/goatui)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-GoatUI is built from scratch to provide a desktop-grade application experience inside standard and modern terminal emulators. It features a reactive unidirectional data flow (TEA), double-buffered diff rendering, TrueColor RGB support, multi-rune Unicode grapheme cluster handling, physical animation controllers, high-fidelity terminal graphics (Kitty, iTerm2, Sixel, Half-Block TrueColor, Braille), an fzf-style Omnibar, an embeddable PTY terminal widget, and built-in service screens.
+GoatUI is a TUI framework written in Go with only `golang.org/x/sys` as a direct dependency. It implements unidirectional data flow (TEA), double-buffered diff rendering, 24-bit TrueColor RGB output, multi-rune Unicode grapheme cluster width calculation, spring and easing animations, terminal graphics protocols (Kitty, iTerm2, Sixel, Half-Block TrueColor, Braille), an fzf-style Omnibar command palette, an embeddable PTY terminal widget, and built-in file explorer and HTTP viewer screens.
 
 ---
 
-## ✨ Features
+## Features
 
-- **⚡ Reactive TEA Architecture**:
+- **TEA Architecture (`pkg/tea`)**:
   - Unidirectional architecture (`Init`, `Update`, `View`) inspired by Elm and Bubbletea.
-  - Concurrency-safe non-blocking command batching (`tea.Batch`, `tea.Sequence`).
-  - Automated terminal resize detection via signals and polling, plus optional frame-rate capping (`WithFPS`).
-  - `FocusManager` (`pkg/tea`) for coordinated keyboard focus traversal across `Focusable` components.
-- **🖥️ Dual-Buffer Diff Renderer & Grapheme Clusters**:
-  - Radix diffing between front and back buffers with Mode 2026 synchronized output to minimize ANSI escape sequences.
-  - Full TrueColor (24-bit RGB), 256-color, and 16-color palette support.
-  - Multi-rune Unicode grapheme cluster width and rendering (`StringWidth`, `RuneWidth`), supporting ZWJ sequences, combining marks, variation selectors, skin-tone modifiers, and regional indicator flags, with strict rectangular clipping (`Buffer.SetClip`).
-- **📐 Layout & Declarative UI System**:
-  - Flexbox-like layout engine (`Fixed`, `Percent`, `Flex`, `FlexMin`, `FlexBounded`, `Min`, `Max`, `Ratio`).
+  - Concurrency-safe command batching (`tea.Batch`, `tea.Sequence`).
+  - Terminal resize detection via OS signals and polling, with optional frame-rate capping (`WithFPS`).
+  - `FocusManager` for keyboard focus traversal across `Focusable` components.
+- **Double-Buffered Diff Renderer and Grapheme Clusters (`pkg/core`)**:
+  - Diffing between front and back cell buffers with Mode 2026 synchronized output to reduce ANSI escape sequences.
+  - 24-bit TrueColor RGB, 256-color, and 16-color palette support.
+  - Multi-rune Unicode grapheme cluster width calculation and rendering (`StringWidth`, `RuneWidth`), supporting ZWJ sequences, combining marks, variation selectors, skin-tone modifiers, and regional indicator flags, with rectangular clipping (`Buffer.SetClip`).
+- **Layout and Declarative UI (`pkg/layout`, `pkg/ui`, `pkg/style`)**:
+  - Flexbox-like constraint solver (`Fixed`, `Percent`, `Flex`, `FlexMin`, `FlexBounded`, `Min`, `Max`, `Ratio`).
   - Declarative `ui` primitives (`VBox`, `HBox`, `Card`, `StatCard`, `Badge`, `KeyHints`, `FormField`, `ScrollView`, `ToastManager`).
-  - CSS-like box model with padding, borders, and embedded border titles (`Style.Title(...)`).
-- **🎨 YAML Theme Engine**:
-  - Live runtime theme switching with file watcher hot-reloading (`pkg/theme/watcher.go`).
-  - Ships with built-in presets (`GoatDarkTheme`, `SynodicDarkTheme`, `DraculaTheme`, `CatppuccinTheme`, `NordTheme`, `MonokaiTheme`, `CyberpunkTheme`, `MatrixTheme`, `ForestTheme`).
-- **🧭 Trie URL Router & Window Manager**:
+  - Box model with padding, borders, and embedded border titles (`Style.Title(...)`).
+- **YAML Theme Engine (`pkg/theme`)**:
+  - Runtime theme switching with file-watcher hot-reloading (`pkg/theme/watcher.go`).
+  - Built-in presets: `GoatDark`, `SynodicDark`, `Dracula`, `CatppuccinMocha`, `Nord`, `Monokai`, `Cyberpunk`, `Matrix`, `Forest`.
+- **Trie URL Router and Window Manager (`pkg/router`, `pkg/window`)**:
   - Screen stack navigation with URL routing (`goat://...`, `file://...`, `http://...`), route parameters, and query parameters.
-  - Multi-tier modal dialog overlay system (`AlertModal`, `ConfirmModal`, `InputModal`, `PasswordModal`).
-  - Integrated **Omnibar** command palette (`Ctrl+K`) with fzf-like fuzzy matching, score sorting, title highlighting, command history, and `Tab` autocompletion.
-- **🛡️ Role-Based Access Control (RBAC)**:
-  - Route guards and role checks (`RequireAuth`, `RequireRole`, `RequirePermission`).
-  - Component-level security visibility and authorization checks.
-- **🧩 Rich Widget Library**:
-  - **VirtualTable & VirtualList**: Virtualized scrolling for 100k+ rows / 1M+ items, mouse wheel support, and dynamic column sizing.
-  - **TextInput & TextArea**: Single-line input (password masking, readline shortcuts, validation) and multi-line `TextArea` editor (vertical/horizontal scrolling, optional line numbers, read-only mode, mouse support).
-  - **TerminalWidget & VTerm**: Embeddable virtual terminal emulator with ANSI/VT escape decoding, 16/256/TrueColor SGR, alternate screen buffer, scrollback history, and cross-platform PTY sessions (`StartShell` via ConPTY on Windows, PTY on Linux, piped shell fallback on BSD/macOS).
-  - **DataGridWidget & MarkdownRenderer**: Paginated filterable tabular grid with CSV export, and structured markdown preview renderer.
+  - Modal dialog overlays (`AlertModal`, `ConfirmModal`, `InputModal`, `PasswordModal`).
+  - Integrated **Omnibar** command palette (`Ctrl+K`) with fuzzy matching, score sorting, title highlighting, command history, and `Tab` autocompletion.
+- **Role-Based Access Control (`pkg/security`)**:
+  - Route guards and role/permission middleware (`RequireAuth`, `RequireRole`, `RequirePermission`).
+  - Component-level visibility and authorization checks via `SecurityManager`.
+- **Widget Library (`pkg/widgets`, `pkg/terminal`)**:
+  - **VirtualTable and VirtualList**: Virtualized scrolling for large datasets, mouse wheel support, and dynamic column sizing.
+  - **TextInput and TextArea**: Single-line input (password masking, readline shortcuts, validation via `pkg/validation`) and multi-line `TextArea` editor (vertical/horizontal scrolling, optional line numbers, read-only mode, mouse support).
+  - **TerminalWidget and VTerm**: Embeddable virtual terminal emulator with ANSI/VT escape decoding, 16/256/TrueColor SGR, alternate screen buffer, scrollback history, and cross-platform PTY sessions (`StartShell` via ConPTY on Windows, PTY on Linux, piped shell fallback on BSD/macOS).
+  - **DataGridWidget and MarkdownRenderer**: Paginated filterable tabular grid with CSV export, and structured markdown renderer.
   - **Interactive Controls**: `Tabs`, `TreeView`, `Checkbox`/`CheckboxGroup`, `RadioButton`/`RadioGroup`, `Button`, `Select`, `Slider`, `Divider`, `Spinner`, `ColorPickerModal`, `Gauge`, `Sparkline`, `Histogram`, and `BrailleCanvas`.
   - **ScrollView**: Viewport-clipped vertical scrolling container with optional scrollbar for wrapping any `ui.View`.
-- **🎬 Physics & Animation Engine**:
+- **Physics and Animation Engine (`pkg/animation`)**:
   - Spring dynamics with configurable stiffness, damping, and mass.
   - Easing curves (`Linear`, `EaseInQuad`..`EaseInOutBounce`, etc.), `SequenceController`, `ParallelController`, and `SmoothFloat`.
   - 2D `ParticleSystem` for confetti and spark effects.
-- **🖼️ Terminal Graphics & Media**:
-  - Capability auto-detection (`DetectProtocol`) evaluating in order: **Kitty Graphics** (`KittyEncoder`), **iTerm2 Inline Images** (`ITerm2Encoder`), **DEC Sixel** (`SixelEncoder`), **Half-Block TrueColor** (`HalfBlockRenderer` with area-averaged/bilinear resampling and aspect ratio correction), and **Braille** (`BrailleRenderer` 2×4 dot matrix).
+- **Terminal Graphics and Media (`pkg/media`)**:
+  - Capability detection (`DetectProtocol`) evaluating in order: **Kitty Graphics** (`KittyEncoder`), **iTerm2 Inline Images** (`ITerm2Encoder`), **DEC Sixel** (`SixelEncoder`), **Half-Block TrueColor** (`HalfBlockRenderer` with area-averaged/bilinear resampling and aspect ratio correction), and **Braille** (`BrailleRenderer` 2x4 dot matrix).
   - `ImageWidget` and `VideoPlayerWidget` supporting animated GIF playback and scaling modes (`ScaleFit`, `ScaleFill`, `ScaleStretch`).
-- **📁 Built-in Services**:
-  - **Interactive File Explorer** (`explorer.FileExplorerScreen`): Directory navigation, breadcrumb location bar, multi-file selection, cut/copy/paste, deletion, file preview, and configurable icon modes (`ASCII`, `Unicode`, `NerdFont`, `Emoji`).
-  - **HTTP/HTTPS Viewer** (`network.HTTPViewerScreen`): Asynchronous HTTP GET inspector (`FetchURLCmd`) displaying status codes, latency, toggleable headers, and prettified JSON/scrollable body payloads.
+- **Built-in Services (`pkg/services`)**:
+  - **File Explorer** (`explorer.FileExplorerScreen`): Directory navigation, breadcrumb location bar, multi-file selection, cut/copy/paste, deletion, file preview, and configurable icon modes (`ASCII`, `Unicode`, `NerdFont`, `Emoji`).
+  - **HTTP/HTTPS Viewer** (`network.HTTPViewerScreen`): Asynchronous HTTP GET inspector (`FetchURLCmd`) displaying status codes, latency, toggleable headers, and formatted JSON/scrollable response bodies.
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 ### Installation
 
 ```bash
-go get -u github.com/baibeicha/goatui
+go get github.com/baibeicha/goatui@v0.1.0-b.1
+```
+
+Or install the latest version:
+
+```bash
+go get github.com/baibeicha/goatui@latest
 ```
 
 ### Minimal TEA Application
@@ -140,33 +148,36 @@ func main() {
 
 ---
 
-## 🕹️ Running Examples
+## Running Examples
 
-### 1. Full Desktop Application
-Experience a multi-screen desktop application with `WindowManager`, `Router`, RBAC route guards, `FileExplorerScreen`, `HTTPViewerScreen` (via `http://...` in Omnibar), `ImageWidget`, `VideoPlayerWidget`, and `ParticleSystem`:
+### 1. Desktop Application (`examples/desktop_app`)
+
+Multi-screen application demonstrating `WindowManager`, `Router`, RBAC route guards, `FileExplorerScreen`, `HTTPViewerScreen` (via `http://...` in Omnibar), `ImageWidget`, `VideoPlayerWidget`, and `ParticleSystem`:
 
 ```bash
 go run ./examples/desktop_app
 ```
 
-**Key Controls in Desktop App:**
+Key controls:
 - `1` .. `6`: Switch tabs (`Dashboard`, `Processes`, `Admin`, `Settings`, `Files`, `Media`)
 - `Ctrl+K`: Open Omnibar command palette and URL/file navigator (`http://...`, `https://...`, `file://...`, `/files/...`, `/processes/...`)
 - `Tab`: Auto-complete Omnibar paths/commands
 - `T`: Toggle Admin/Guest role (live RBAC route guard demo)
 - `I` (in Settings / Explorer): Cycle file explorer icon modes (`ASCII` -> `Unicode` -> `NerdFont` -> `Emoji`)
-- `C` (in Media tab): Launch confetti & spark particle effects (`M`: toggle Braille/Half-block, `P`: play/pause video, `N`: next frame, `F`: cycle scale mode, `B`: trigger bouncy spring)
+- `C` (in Media tab): Launch confetti and spark particle effects (`M`: toggle Braille/Half-block, `P`: play/pause video, `N`: next frame, `F`: cycle scale mode, `B`: trigger spring)
 - `Esc`: Pop screen / go back or close modal; `Q`: Exit
 
-### 2. Quick Dashboard (`goatui.NewApp`)
-Batteries-included rapid dashboard built with the `goatui.NewApp` scaffold, KPI `StatCard`s, `Histogram`, `Spinner`, `CheckboxGroup`, `RadioGroup`, `Slider`, `Select`, `Button`, toasts, and modal dialogs:
+### 2. Quick Dashboard (`examples/quick_dashboard`)
+
+Dashboard built with `goatui.NewApp` (`app.go`), `StatCard`, `Histogram`, `Spinner`, `CheckboxGroup`, `RadioGroup`, `Slider`, `Select`, `Button`, toasts, and modal dialogs:
 
 ```bash
 go run ./examples/quick_dashboard
 ```
 
-### 3. Widget Showcase
-Inspect individual low-level layouts, `BrailleCanvas`, `Sparkline`, `Gauge`, `VirtualTable`, and hit-tested mouse regions:
+### 3. Widget Showcase (`examples/showcase`)
+
+Demonstrates low-level layouts, `BrailleCanvas`, `Sparkline`, `Gauge`, `VirtualTable`, and hit-tested mouse regions:
 
 ```bash
 go run ./examples/showcase
@@ -174,35 +185,35 @@ go run ./examples/showcase
 
 ---
 
-## 🧪 Testing
+## Testing
 
-Run all unit and integration tests with Go race detector:
+Run all unit and integration tests with the Go race detector:
 
 ```bash
 go test -race -count=1 ./...
 ```
 
-Headless UI verification is powered by `testkit.MockDriver` and `testkit.ScreenHarness`:
+Headless UI verification is provided by `testkit.MockDriver` and `testkit.ScreenHarness`:
 - `testkit.NewMockDriver(width, height)` injects key, mouse, and resize events without a physical TTY.
 - `testkit.NewScreenHarness(width, height)` decodes rendered ANSI output from `MockDriver.OutBytes()` through `VTerm` so tests can assert against `Lines()`, `Line(y)`, `Contains(substr)`, `AssertContains(t, substr)`, and `Cell(x, y)`.
 
 ---
 
-## 📁 Repository Structure
+## Repository Structure
 
 ```text
 goatui/
 ├── examples/
-│   ├── desktop_app/     # Full-featured multi-screen desktop application
-│   ├── quick_dashboard/ # High-level goatui.NewApp dashboard & controls demo
-│   └── showcase/        # Interactive widget & layout showcase
+│   ├── desktop_app/     # Multi-screen application with WindowManager, Router, RBAC, and services
+│   ├── quick_dashboard/ # High-level goatui.NewApp dashboard and controls demo
+│   └── showcase/        # Widget and layout showcase
 ├── pkg/
-│   ├── animation/       # Physics springs, easings, particles, and sequences
+│   ├── animation/       # Springs, easings, particles, and animation sequences
 │   ├── core/
-│   │   ├── buffer/      # Memory cell buffer, clipping, rune/grapheme width
+│   │   ├── buffer/      # Cell buffer, clipping, rune/grapheme width calculation
 │   │   ├── cell/        # 24-bit TrueColor cells and text styling attributes
 │   │   └── renderer/    # Double-buffered terminal diff engine (Mode 2026)
-│   ├── driver/          # Cross-platform raw terminal driver & Kitty/VT input parser
+│   ├── driver/          # Cross-platform raw terminal driver and Kitty/VT input parser
 │   ├── layout/          # Flexbox constraints and box positioning
 │   ├── media/           # Kitty, iTerm2, Sixel, Half-block, and Braille graphics
 │   ├── router/          # Trie URL router and route context
@@ -211,23 +222,24 @@ goatui/
 │   │   ├── explorer/    # File explorer with multi-select and icon sets
 │   │   └── network/     # Asynchronous HTTP/HTTPS response viewer
 │   ├── spatial/         # Rectangles, 2D coordinates, and hit-test spatial map
-│   ├── style/           # CSS-like styling, borders, and box decoration
-│   ├── tea/             # Elm-inspired reactive runtime, FrameArena, FocusManager
+│   ├── style/           # Styling, borders, and box decoration
+│   ├── tea/             # Elm-inspired reactive runtime, Frame, FocusManager
 │   ├── terminal/        # VTerm ANSI emulator, PTYSession, TerminalWidget
 │   ├── testkit/         # MockDriver and ScreenHarness for headless testing
-│   ├── theme/           # YAML theme definitions and live file watcher
+│   ├── theme/           # YAML theme definitions and file watcher
 │   ├── ui/              # Declarative VBox/HBox, Cards, ScrollView, Toasts
 │   ├── validation/      # Declarative field and form validation rules
 │   ├── widgets/         # VirtualTable, TextInput, TextArea, DataGrid, Markdown, etc.
-│   └── window/          # WindowManager, Screen life-cycle, Modals, Omnibar
-├── themes/              # Built-in YAML color schemes
-├── app.go               # Batteries-included App scaffold
-├── goatui.go            # High-level framework facade
-└── README.md
+│   └── window/          # WindowManager, Screen lifecycle, Modals, Omnibar
+├── themes/              # Built-in YAML color schemes (cyberpunk.yaml, matrix.yaml)
+├── app.go               # High-level App scaffold
+├── goatui.go            # Framework facade
+├── README.md
+└── README.ru.md
 ```
 
 ---
 
-## 📄 License
+## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
